@@ -171,24 +171,59 @@ inline std::string extract_html_title(const std::string& html) {
     return strip_tags_simple(html.substr(gt + 1, b - gt - 1));
 }
 
+// Truncate a UTF-8 string to at most `max_chars` Unicode codepoints (not raw bytes!)
+inline std::string utf8_truncate_chars(const std::string& s, size_t max_chars) {
+    size_t chars = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            if (chars >= max_chars) return s.substr(0, i);
+            chars++;
+        }
+        i++;
+    }
+    return s;
+}
+
 inline std::string html_to_text(const std::string& html, size_t max_chars = 6000) {
     std::string low = ci_lower(html);
+
+    // Prefer <article> or <main> body when present and substantial, so hero/nav chrome doesn't burn the budget
+    size_t scan_start = 0, scan_end = html.size();
+    auto try_focus = [&](const char* open_t, const char* close_t) -> bool {
+        size_t o = low.find(open_t);
+        if (o == std::string::npos) return false;
+        size_t gt = low.find('>', o);
+        if (gt == std::string::npos) return false;
+        size_t c = low.rfind(close_t);
+        if (c != std::string::npos && c > gt + 600) {
+            scan_start = gt + 1;
+            scan_end = c;
+            return true;
+        }
+        return false;
+    };
+    if (!try_focus("<article", "</article>")) {
+        try_focus("<main", "</main>");
+    }
+
     std::string out;
-    out.reserve(std::min(html.size(), max_chars + 1024));
+    out.reserve(std::min(scan_end - scan_start, max_chars * 3 + 1024));
 
     auto skip_block = [&](size_t& i, const char* close_tag) {
         size_t p = low.find(close_tag, i);
-        if (p == std::string::npos) i = html.size();
+        if (p == std::string::npos || p >= scan_end) i = scan_end;
         else i = p + std::strlen(close_tag);
     };
 
-    for (size_t i = 0; i < html.size(); ) {
+    for (size_t i = scan_start; i < scan_end; ) {
         if (html[i] == '<') {
             if (low.compare(i, 4, "<!--") == 0) { skip_block(i, "-->"); continue; }
             if (low.compare(i, 7, "<script") == 0) { skip_block(i, "</script>"); continue; }
             if (low.compare(i, 6, "<style") == 0) { skip_block(i, "</style>"); continue; }
             if (low.compare(i, 9, "<noscript") == 0) { skip_block(i, "</noscript>"); continue; }
             if (low.compare(i, 4, "<svg") == 0) { skip_block(i, "</svg>"); continue; }
+            if (low.compare(i, 6, "<aside") == 0 && (i + 6 >= low.size() || low[i + 6] == '>' || std::isspace((unsigned char)low[i + 6]))) { skip_block(i, "</aside>"); continue; }
             if (low.compare(i, 4, "<nav") == 0 && (i + 4 >= low.size() || low[i + 4] == '>' || std::isspace((unsigned char)low[i + 4]))) { skip_block(i, "</nav>"); continue; }
             if (low.compare(i, 7, "<header") == 0 && (i + 7 >= low.size() || low[i + 7] == '>' || std::isspace((unsigned char)low[i + 7]))) { skip_block(i, "</header>"); continue; }
             if (low.compare(i, 7, "<footer") == 0 && (i + 7 >= low.size() || low[i + 7] == '>' || std::isspace((unsigned char)low[i + 7]))) { skip_block(i, "</footer>"); continue; }
@@ -197,7 +232,7 @@ inline std::string html_to_text(const std::string& html, size_t max_chars = 6000
                 continue;
             }
             size_t gt = html.find('>', i + 1);
-            if (gt == std::string::npos) break;
+            if (gt == std::string::npos || gt >= scan_end) break;
             std::string tag = low.substr(i + 1, std::min<size_t>(12, gt - i - 1));
             if (tag.rfind("br", 0) == 0 || tag.rfind("/p", 0) == 0 || tag.rfind("/div", 0) == 0 ||
                 tag.rfind("/li", 0) == 0 || tag.rfind("/tr", 0) == 0 || tag.rfind("/h", 0) == 0 ||
@@ -235,8 +270,9 @@ inline std::string html_to_text(const std::string& html, size_t max_chars = 6000
         }
     }
     clean = trim_ws(clean);
-    if (clean.size() > max_chars) {
-        clean = utf8_truncate(clean, max_chars) + "\n...[truncated]";
+    std::string trunc = utf8_truncate_chars(clean, max_chars);
+    if (trunc.size() < clean.size()) {
+        clean = trunc + "\n...[truncated]";
     }
     return clean;
 }
@@ -478,7 +514,7 @@ inline FetchResponse web_fetch(const std::string& url, size_t max_chars = 6000) 
     FetchResponse out;
     out.url = url;
     max_chars = std::clamp<size_t>(max_chars, 500, 20000);
-    auto r = http_get(url, 393216, 12000);
+    auto r = http_get(url, 1048576, 12000);
     out.status = r.status;
     if (!r.ok) {
         out.error = r.error;
@@ -491,7 +527,8 @@ inline FetchResponse web_fetch(const std::string& url, size_t max_chars = 6000) 
         out.title = extract_html_title(r.body);
         out.content = html_to_text(r.body, max_chars);
     } else {
-        out.content = (r.body.size() > max_chars) ? (utf8_truncate(r.body, max_chars) + "\n...[truncated]") : r.body;
+        std::string trunc = utf8_truncate_chars(r.body, max_chars);
+        out.content = (trunc.size() < r.body.size()) ? (trunc + "\n...[truncated]") : r.body;
     }
     out.ok = true;
     return out;

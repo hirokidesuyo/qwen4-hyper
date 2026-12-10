@@ -1427,7 +1427,10 @@ q_norm_rope_split_k(const float* __restrict__ qg, const float* __restrict__ q_no
                     float* __restrict__ q_out, const int* __restrict__ d_pos, float eps) {
     __shared__ float smem[8];
     __shared__ float s_q[256];
-    const int pos = d_pos[0];
+    const int t = blockIdx.y;
+    qg    += (size_t)t * 8192;
+    q_out += (size_t)t * 4096;
+    const int pos = d_pos[t * 3 + 0];
     const int h = blockIdx.x; // 0..15
     const int d = threadIdx.x; // 0..255
     float v = qg[h * 512 + d];
@@ -1453,8 +1456,11 @@ k_norm_rope_store_kv_k(const float* __restrict__ k_raw, const float* __restrict_
                        const int* __restrict__ d_pos, float eps) {
     __shared__ float smem[8];
     __shared__ float s_k[256];
-    const int pos  = d_pos[0];
-    const int slot = d_pos[1]; // BasinKV bounded VRAM slot (== pos when pos < 2048, else recent ring 1536..2047)
+    const int t = blockIdx.y;
+    k_raw += (size_t)t * 512;
+    v_raw += (size_t)t * 512;
+    const int pos  = d_pos[t * 3 + 0];
+    const int slot = d_pos[t * 3 + 1]; // BasinKV bounded VRAM slot (== pos when pos < 2048, else recent ring 1536..2047)
     const int h = blockIdx.x; // 0..1 (2 KV heads)
     const int d = threadIdx.x; // 0..255
     float v = k_raw[h * 256 + d];
@@ -1473,6 +1479,44 @@ k_norm_rope_store_kv_k(const float* __restrict__ k_raw, const float* __restrict_
         k_cache[dst_off + d] = __float2half(s_k[d]);
     }
     v_cache[dst_off + d] = __float2half(v_raw[h * 256 + d]);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gqa_prefill_attn_k(const float* __restrict__ q_all, const half* __restrict__ k_cache,
+                   const half* __restrict__ v_cache, float* __restrict__ out_all,
+                   const int* __restrict__ d_pos, int B) {
+    // Grid: dim3(16, B), Block: 256 -> saturates all SMs & shares K/V in L2 across all B tokens!
+    __shared__ float smem[8];
+    const int h  = blockIdx.x;  // 0..15
+    const int t  = blockIdx.y;  // 0..B-1
+    const int kv_h = h >> 3;    // 0 or 1
+    const int d  = threadIdx.x; // 0..255
+    const int p0 = d_pos[0];
+    const int s0 = d_pos[1];
+    const int seq_len = d_pos[t * 3 + 2];
+    const float qd = q_all[(size_t)t * 4096 + h * 256 + d] * 0.0625f;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int s = 0; s < seq_len; ++s) {
+        if (p0 >= 2048 && s >= 1536) {
+            int rel = (s - s0) & 511;
+            if (rel > t && rel < B) continue; // causal mask for future tokens in same BasinKV ring chunk
+        }
+        size_t off = ((size_t)s * 2 + kv_h) * 256 + d;
+        float kd = __half2float(k_cache[off]);
+        float score = block_sum_256(qd * kd, smem);
+        float m_new = fmaxf(m, score);
+        float alpha = __expf(m - m_new);
+        float p = __expf(score - m_new);
+        float vd = __half2float(v_cache[off]);
+        acc = acc * alpha + p * vd;
+        l = l * alpha + p;
+        m = m_new;
+    }
+    out_all[(size_t)t * 4096 + h * 256 + d] = (l > 0.0f) ? (acc / l) : 0.0f;
 }
 
 extern "C" __global__ void __launch_bounds__(256)

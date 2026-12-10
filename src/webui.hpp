@@ -819,7 +819,7 @@ async function execWebTool(tc, signal) {
     const url = String(tc.args.url || '').trim();
     const r = await fetch('/api/tools/web_fetch', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, max_chars: 2500 }), signal
+      body: JSON.stringify({ url, max_chars: 5000 }), signal
     });
     const d = await r.json();
     if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));

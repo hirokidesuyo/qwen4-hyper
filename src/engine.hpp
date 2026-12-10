@@ -167,6 +167,7 @@ public:
     CUfunction fn_q_norm_rope_split = nullptr;
     CUfunction fn_k_norm_rope_store_kv = nullptr;
     CUfunction fn_gqa_decode_attn = nullptr;
+    CUfunction fn_gqa_prefill_attn = nullptr;
     CUfunction fn_mul_sigmoid_q8_1 = nullptr;
     CUfunction fn_router_top8 = nullptr;
     CUfunction fn_moe_vram_gu = nullptr;
@@ -615,6 +616,7 @@ public:
         gf(fn_q_norm_rope_split, "q_norm_rope_split_k");
         gf(fn_k_norm_rope_store_kv, "k_norm_rope_store_kv_k");
         gf(fn_gqa_decode_attn, "gqa_decode_attn_k");
+        gf(fn_gqa_prefill_attn, "gqa_prefill_attn_k");
         gf(fn_mul_sigmoid_q8_1, "mul_sigmoid_q8_1_k");
         gf(fn_router_top8, "router_top8_softmax_k");
         gf(fn_moe_vram_gu, "moe_vram_gate_up_swiglu_k");
@@ -2017,22 +2019,17 @@ public:
                     gemm(L.attn_k, d_b_xn, d_b_xq, d_b_k_raw, B);
                     gemm(L.attn_v, d_b_xn, d_b_xq, d_b_v_raw, B);
                     CUdeviceptr kc = d_k_cache[L.sub_idx], vc = d_v_cache[L.sub_idx];
-                    for (int t = 0; t < B; ++t) {
-                        CUdeviceptr pqg  = d_b_gr_xn + (size_t)t * 8192 * sizeof(float);
-                        CUdeviceptr pk   = d_b_k_raw + (size_t)t * 512 * sizeof(float);
-                        CUdeviceptr pv   = d_b_v_raw + (size_t)t * 512 * sizeof(float);
-                        CUdeviceptr pat  = d_b_gated + (size_t)t * 4096 * sizeof(float);
-                        CUdeviceptr ppos = d_b_pos   + (size_t)t * 3 * sizeof(int32_t);
-                        void* aq[] = { &pqg, (void*)&L.attn_q_norm.ptr, &d_q, &ppos, &eps };
-                        launch(fn_q_norm_rope_split, Q4_N_HEADS, 1, 256, aq);
-                        void* ak[] = { &pk, &pv, (void*)&L.attn_k_norm.ptr, &kc, &vc, &ppos, &eps };
-                        launch(fn_k_norm_rope_store_kv, Q4_N_KV_HEADS, 1, 256, ak);
-                        void* aa[] = { &d_q, &kc, &vc, &pat, &ppos };
-                        launch(fn_gqa_decode_attn, Q4_N_HEADS, 1, 256, aa);
-                        if (basin.n_cold > BASIN_COLD_SLOTS && ((p0 + t) & 127) == 0) {
-                            basin.refresh_layer(L.sub_idx, cu, st, d_q, kc, vc);
-                        }
+                    // Use d_b_work12 as q_all[B, 4096] (unused during Full Attention)
+                    void* aq[] = { &d_b_gr_xn, (void*)&L.attn_q_norm.ptr, &d_b_work12, &d_b_pos, &eps };
+                    launch(fn_q_norm_rope_split, Q4_N_HEADS, (unsigned)B, 256, aq);
+                    void* ak[] = { &d_b_k_raw, &d_b_v_raw, (void*)&L.attn_k_norm.ptr, &kc, &vc, &d_b_pos, &eps };
+                    launch(fn_k_norm_rope_store_kv, Q4_N_KV_HEADS, (unsigned)B, 256, ak);
+                    if (basin.n_cold > BASIN_COLD_SLOTS) {
+                        CUdeviceptr q_last = d_b_work12 + (size_t)(B - 1) * 4096 * sizeof(float);
+                        basin.refresh_layer(L.sub_idx, cu, st, q_last, kc, vc);
                     }
+                    void* aa[] = { &d_b_work12, &kc, &vc, &d_b_gated, &d_b_pos, &B };
+                    launch(fn_gqa_prefill_attn, Q4_N_HEADS, (unsigned)B, 256, aa);
                     void* am[] = { &d_b_gated, &d_b_gr_xn, &d_b_xq_hc };
                     launch(fn_mul_sigmoid_q8_1, Q4_N_HEADS, (unsigned)B, 256, am);
                     gemm(L.attn_output, d_b_gated, d_b_xq_hc, d_b_ao, B);
