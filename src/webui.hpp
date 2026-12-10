@@ -774,9 +774,17 @@ async function sendCurrent() {
   if (cfg.sys && cfg.sys.trim()) sysParts.push(cfg.sys.trim());
   if (cfg.web) sysParts.push(WEB_TOOL_SYS());
   if (sysParts.length) apiMsgs.push({ role: 'system', content: sysParts.join('\n\n') });
-  for (const m of c.messages) apiMsgs.push({ role: m.role, content: m.content });
+  for (const m of c.messages) {
+    if (m.apiTurns && m.apiTurns.length) {
+      for (const t of m.apiTurns) apiMsgs.push(t);
+    } else if (m.role === 'assistant' && m.rawHistory) {
+      apiMsgs.push({ role: 'assistant', content: m.rawHistory });
+    } else {
+      apiMsgs.push({ role: m.role, content: m.content });
+    }
+  }
 
-  const asst = { role: 'assistant', content: '', reasoning: '', tools: [], streaming: true, stats: '' };
+  const asst = { role: 'assistant', content: '', reasoning: '', tools: [], apiTurns: [], streaming: true, stats: '' };
   c.messages.push(asst);
   autoScroll = true;
   lastStreamMd = '';
@@ -791,7 +799,7 @@ async function sendCurrent() {
   try {
     const maxRounds = cfg.web ? 3 : 1;
     for (let round = 0; round < maxRounds; round++) {
-      let turnContent = '';
+      let turnContent = '', turnRaw = '';
       if (round > 0) $('liveStat').textContent = 'Prefilling tool result...';
       const payload = {
         model: modelId,
@@ -846,6 +854,7 @@ async function sendCurrent() {
               scheduleStreamUpdate(asst);
             }
             if (j.usage && j.usage.completion_tokens) turnTok = j.usage.completion_tokens;
+            if (typeof j.raw_output === 'string') turnRaw = j.raw_output;
           } catch {}
         }
         if (roundFirstT) {
@@ -861,6 +870,7 @@ async function sendCurrent() {
         asst.content = tc
           ? turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim()
           : turnContent.trim();
+        asst.apiTurns.push({ role: 'assistant', content: turnRaw || asst.content });
         break;
       }
 
@@ -884,8 +894,10 @@ async function sendCurrent() {
       }
       renderMessages();
 
-      apiMsgs.push({ role: 'assistant', content: `<tool_call>\n${tc.rawJson}\n</tool_call>` });
-      apiMsgs.push({ role: 'user', content: `<tool_response>\n${toolRespText}\n</tool_response>` });
+      const asstTurn = { role: 'assistant', content: turnRaw || `<tool_call>\n${tc.rawJson}\n</tool_call>` };
+      const userTurn = { role: 'user', content: `<tool_response>\n${toolRespText}\n</tool_response>` };
+      apiMsgs.push(asstTurn, userTurn);
+      asst.apiTurns.push(asstTurn, userTurn);
       if (asst.reasoning) asst.reasoning += '\n\n';
     }
   } catch (err) {

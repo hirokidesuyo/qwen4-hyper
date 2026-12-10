@@ -662,6 +662,7 @@ class OpenAIServer {
         };
 
         auto t_dec0 = std::chrono::steady_clock::now();
+        std::string raw_output;
         const int limit = (max_tokens > 0) ? max_tokens : (eng.cfg.max_ctx - pos);
         for (int step = 0; step < limit; ++step) {
             if (stop_flag.load(std::memory_order_relaxed) || !client_alive) break;
@@ -670,7 +671,9 @@ class OpenAIServer {
                 break;
             }
             completion_tokens++;
-            utf8_pending += eng.tok.decode_token(next_tok);
+            std::string tok_str = eng.tok.decode_token(next_tok);
+            raw_output += tok_str;
+            utf8_pending += tok_str;
             size_t valid = utf8_valid_prefix(utf8_pending);
             if (valid > 0) {
                 std::string piece = utf8_pending.substr(0, valid);
@@ -719,7 +722,8 @@ class OpenAIServer {
                         + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason
                         + "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_ids.size())
                         + ",\"completion_tokens\":" + std::to_string(completion_tokens)
-                        + ",\"total_tokens\":" + std::to_string(prompt_ids.size() + completion_tokens) + "}}\n\n"
+                        + ",\"total_tokens\":" + std::to_string(prompt_ids.size() + completion_tokens)
+                        + "},\"raw_output\":\"" + json_escape(raw_output) + "\"}\n\n"
                         + "data: [DONE]\n\n";
                 } else {
                     end_chunk = "data: {\"id\":\"" + comp_id + "\",\"object\":\"text_completion\",\"created\":"
