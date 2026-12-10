@@ -268,6 +268,43 @@ public:
     CpuBlockQ8K cpu_hq[8][2];       // up to 8 cold experts, 512 / 256 = 2 blocks
     float       cpu_h[8][Q4_FFN_DIM];
 
+    // Batched Prefill (Expert-Grouped GEMM) scratch buffers (lazily allocated)
+    static constexpr int PREFILL_BATCH_MAX = 128;
+    static constexpr size_t XQ_ROW_BYTES = (Q4_N_EMBD / 32) * 36;
+    bool        prefill_bufs_ready = false;
+    CUdeviceptr d_b_r = 0, d_b_ple = 0, d_b_fo = 0, d_b_sg = 0, d_b_inj = 0;
+    CUdeviceptr d_b_xq = 0, d_b_fo_vram = 0, d_b_fo_cpu = 0;
+    uint8_t*    h_b_route = nullptr;
+    float*      h_b_r = nullptr;
+    float*      h_b_fo_cpu = nullptr;
+    int32_t*    h_b_pos = nullptr;
+    std::vector<CpuBlockQ8K> b_xq_buf;   // PREFILL_BATCH_MAX * 8
+    std::vector<float>       b_thr_h;    // nt * PREFILL_BATCH_MAX * Q4_FFN_DIM
+    std::vector<CpuBlockQ8K> b_thr_hq;   // nt * PREFILL_BATCH_MAX * 2
+    std::vector<float>       b_thr_fo;   // nt * PREFILL_BATCH_MAX * Q4_N_EMBD
+
+    void ensure_prefill_buffers() {
+        if (prefill_bufs_ready) return;
+        d_b_r       = dalloc((size_t)PREFILL_BATCH_MAX * Q4_HC_DIM * sizeof(float));
+        d_b_ple     = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_fo      = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_sg      = dalloc((size_t)PREFILL_BATCH_MAX * sizeof(float));
+        d_b_inj     = dalloc((size_t)PREFILL_BATCH_MAX * Q4_HC * sizeof(float));
+        d_b_xq      = dalloc((size_t)PREFILL_BATCH_MAX * XQ_ROW_BYTES);
+        d_b_fo_vram = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_fo_cpu  = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_route,  (size_t)PREFILL_BATCH_MAX * ROUTE_PKG_BYTES, CU_MEMHOSTALLOC_PORTABLE), "h_b_route");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_r,      (size_t)PREFILL_BATCH_MAX * Q4_HC_DIM * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_r");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_fo_cpu, (size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_fo_cpu");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_pos,    (size_t)PREFILL_BATCH_MAX * 3 * sizeof(int32_t), CU_MEMHOSTALLOC_PORTABLE), "h_b_pos");
+        int nt = std::max(1, pool.n_threads);
+        b_xq_buf.resize((size_t)PREFILL_BATCH_MAX * (Q4_N_EMBD >> 8));
+        b_thr_h.resize((size_t)nt * PREFILL_BATCH_MAX * Q4_FFN_DIM);
+        b_thr_hq.resize((size_t)nt * PREFILL_BATCH_MAX * (Q4_FFN_DIM >> 8));
+        b_thr_fo.resize((size_t)nt * PREFILL_BATCH_MAX * Q4_N_EMBD);
+        prefill_bufs_ready = true;
+    }
+
     // PLE token history ring
     int32_t ple_ring[32]{};
 
@@ -1220,7 +1257,7 @@ public:
         DWORD n_io = 0;
     };
 
-    void start_nvme_reads(int il, const int* cpu_ids, int n_cpu, AsyncNvmeBatch& batch) {
+    void start_nvme_reads(int il, const int* cpu_ids, int n_cpu, AsyncNvmeBatch& batch, int ev_offset = 0) {
         batch.n_io = 0;
         if (!lru_slab) return;
         if (h_shard1_io == INVALID_HANDLE_VALUE && (!use_pack || h_pack_io == INVALID_HANDLE_VALUE)) return;
@@ -1231,26 +1268,27 @@ public:
 
         auto issue_read = [&](HANDLE h_io, uint8_t* dst, uint64_t off, size_t sz) {
             DWORD idx = batch.n_io++;
-            ResetEvent(io_events[idx]);
+            HANDLE ev = io_events[ev_offset + (int)idx];
+            ResetEvent(ev);
             batch.ovs[idx] = {};
             batch.ovs[idx].Offset     = (DWORD)(off & 0xFFFFFFFFull);
             batch.ovs[idx].OffsetHigh = (DWORD)(off >> 32);
-            batch.ovs[idx].hEvent     = io_events[idx];
+            batch.ovs[idx].hEvent     = ev;
             DWORD got = 0;
             BOOL ok = ReadFile(h_io, dst, (DWORD)sz, &got, &batch.ovs[idx]);
             if (!ok) {
                 DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
-                    batch.wait_ev[idx] = io_events[idx];
+                    batch.wait_ev[idx] = ev;
                 } else {
                     std::fprintf(stderr, "\n[NVME_ERR] ReadFile failed err=%lu off=%llu sz=%zu\n",
                                  (unsigned long)err, (unsigned long long)off, sz);
-                    SetEvent(io_events[idx]);
-                    batch.wait_ev[idx] = io_events[idx];
+                    SetEvent(ev);
+                    batch.wait_ev[idx] = ev;
                 }
             } else {
-                SetEvent(io_events[idx]);
-                batch.wait_ev[idx] = io_events[idx];
+                SetEvent(ev);
+                batch.wait_ev[idx] = ev;
             }
         };
 
@@ -1745,6 +1783,388 @@ public:
         }
     }
 
+    // Layer-First Expert-Grouped Batched Prefill:
+    // Processes up to PREFILL_BATCH_MAX (64) tokens per chunk across each layer, grouping all CPU/NVMe
+    // routed experts across the chunk so each active weight matrix is read from RAM/NVMe & unpacked ONCE.
+    int32_t forward_prefill_batch(const int32_t* tokens, int n_tok, int pos_start, bool need_logits,
+                                  float temp = 0.0f, float top_p = 0.95f, int top_k = 20,
+                                  std::mt19937* rng = nullptr, const std::atomic<bool>* cancel_flag = nullptr) {
+        if (n_tok <= 0) return 0;
+        if (n_tok == 1) {
+            return forward_token(tokens[0], pos_start, need_logits, temp, top_p, top_k, rng);
+        }
+        int c0 = 0;
+        // Ensure all 40 CUDA Graphs (gdn_graph + shexp_graph) are captured on the very first token
+        if (!gdn_graph[0] || !shexp_graph[0]) {
+            forward_token(tokens[0], pos_start, false, temp, top_p, top_k, rng);
+            c0 = 1;
+            if (n_tok - c0 == 1) {
+                return forward_token(tokens[1], pos_start + 1, need_logits, temp, top_p, top_k, rng);
+            }
+        }
+
+        ensure_prefill_buffers();
+        float eps = Q4_RMS_EPS;
+        int one = 1, zero = 0;
+        int32_t out_tok = 0;
+
+        struct ExpTokRef { int t; float w; };
+        std::vector<ExpTokRef> exp_buckets[Q4_N_EXP];
+        for (int e = 0; e < Q4_N_EXP; ++e) exp_buckets[e].reserve(8);
+
+        while (c0 < n_tok) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
+            int p0 = pos_start + c0;
+            int B = std::min(PREFILL_BATCH_MAX, n_tok - c0);
+            // Never straddle BASIN_W (2048) inside a chunk so BasinKV's one-time 2K archive triggers cleanly
+            if (p0 < BASIN_W && p0 + B > BASIN_W) B = BASIN_W - p0;
+            if (B == 1) {
+                bool last_c = (c0 + 1 == n_tok) && need_logits;
+                out_tok = forward_token(tokens[c0], p0, last_c, temp, top_p, top_k, rng);
+                c0 += 1;
+                continue;
+            }
+            bool chunk_need_logits = need_logits && (c0 + B == n_tok);
+
+            if (vram_copy_pending) {
+                cu.cuStreamSynchronize(st_copy);
+                vram_copy_pending = false;
+            }
+            // Archive any evicting BasinKV ring blocks for this chunk when p0 >= BASIN_W
+            if (p0 >= BASIN_W) {
+                for (int t = 0; t < B; ++t) {
+                    basin.prepare_step(p0 + t, cu, st, d_k_cache, d_v_cache);
+                }
+            }
+
+            // 1. Embed all B tokens into h_b_r and upload in one DMA
+            for (int t = 0; t < B; ++t) {
+                float* dst = h_b_r + (size_t)t * Q4_HC_DIM;
+                const uint8_t* erow = h_token_embd + (size_t)tokens[c0 + t] * token_embd_rb;
+                if (token_embd_type == GGML_BF16) {
+                    const uint16_t* b = (const uint16_t*)erow;
+                    for (int i = 0; i < Q4_N_EMBD; ++i) dst[i] = bf16_to_fp32(b[i]);
+                } else if (token_embd_type == GGML_IQ4_NL) {
+                    dequant_iq4_nl_row(erow, dst, Q4_N_EMBD);
+                } else if (token_embd_type == GGML_Q8_0) {
+                    dequant_q8_0_row(erow, dst, Q4_N_EMBD);
+                }
+                for (int c = 1; c < Q4_HC; ++c) std::memcpy(dst + c * Q4_N_EMBD, dst, Q4_N_EMBD * sizeof(float));
+            }
+            cu.cuMemcpyHtoDAsync_v2(d_b_r, h_b_r, (size_t)B * Q4_HC_DIM * sizeof(float), st);
+
+            // Prepare device pos table for Full Attention layers
+            for (int t = 0; t < B; ++t) {
+                int pt = p0 + t;
+                h_b_pos[t * 3 + 0] = pt;
+                h_b_pos[t * 3 + 1] = (pt < BASIN_W) ? pt : (BASIN_RECENT_START + ((pt - BASIN_RECENT_START) & 511));
+                h_b_pos[t * 3 + 2] = (pt < BASIN_W) ? (pt + 1) : BASIN_W;
+            }
+
+            // 2. Layer-first forward pass across all 40 layers
+            for (int il = 0; il < Q4_N_LAYERS; ++il) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
+                LayerWeights& L = layers[il];
+
+                // Precompute PLE embeddings for all B tokens before blk.1
+                if (il == Q4_PLE_LAYER) {
+                    for (int t = 0; t < B; ++t) {
+                        start_ple_reads(tokens[c0 + t], p0 + t);
+                        finish_ple_reads();
+                        cu.cuMemcpyDtoDAsync_v2(d_b_ple + (size_t)t * Q4_N_EMBD * sizeof(float),
+                                                d_ple_emb, Q4_N_EMBD * sizeof(float), st);
+                    }
+                }
+
+                // ---- Stage 1: GPU Attention/GDN + Router + Shared Expert for all B tokens (ZERO host syncs!) ----
+                for (int t = 0; t < B; ++t) {
+                    CUdeviceptr pr   = d_b_r   + (size_t)t * Q4_HC_DIM * sizeof(float);
+                    CUdeviceptr pfo  = d_b_fo  + (size_t)t * Q4_N_EMBD * sizeof(float);
+                    CUdeviceptr psg  = d_b_sg  + (size_t)t * sizeof(float);
+                    CUdeviceptr pinj = d_b_inj + (size_t)t * Q4_HC * sizeof(float);
+                    CUdeviceptr pxq  = d_b_xq  + (size_t)t * XQ_ROW_BYTES;
+
+                    cu.cuMemcpyDtoDAsync_v2(d_r, pr, Q4_HC_DIM * sizeof(float), st);
+                    if (il == Q4_PLE_LAYER) {
+                        cu.cuMemcpyDtoDAsync_v2(d_ple_emb, d_b_ple + (size_t)t * Q4_N_EMBD * sizeof(float),
+                                                Q4_N_EMBD * sizeof(float), st);
+                    }
+                    if (il >= 2) {
+                        cu.cuMemcpyDtoDAsync_v2(d_fo, pfo, Q4_N_EMBD * sizeof(float), st);
+                        cu.cuMemcpyDtoDAsync_v2(d_inj_ffn, pinj, Q4_HC * sizeof(float), st);
+                    }
+                    if (!L.is_gdn) {
+                        cu.cuMemcpyHtoDAsync_v2(d_pos, h_b_pos + t * 3, 3 * sizeof(int32_t), st);
+                    }
+                    cu.check(cu.cuGraphLaunch(gdn_graph[il], st), "batch launch gdn_graph");
+                    cu.check(cu.cuGraphLaunch(shexp_graph[il], st), "batch launch shexp_graph");
+
+                    cu.cuMemcpyDtoDAsync_v2(pr,   d_r,       Q4_HC_DIM * sizeof(float), st);
+                    cu.cuMemcpyDtoDAsync_v2(pfo,  d_fo,      Q4_N_EMBD * sizeof(float), st);
+                    cu.cuMemcpyDtoDAsync_v2(psg,  d_sg,      sizeof(float), st);
+                    cu.cuMemcpyDtoDAsync_v2(pinj, d_inj_ffn, Q4_HC * sizeof(float), st);
+                    cu.cuMemcpyDtoDAsync_v2(pxq,  d_xq,      XQ_ROW_BYTES, st);
+                    cu.cuMemcpyDtoHAsync_v2(h_b_route + (size_t)t * ROUTE_PKG_BYTES, d_route_pkg, ROUTE_PKG_BYTES, st);
+
+                    if (!L.is_gdn && basin.n_cold > BASIN_COLD_SLOTS && ((p0 + t) & 127) == 0) {
+                        basin.refresh_layer(L.sub_idx, cu, st, d_q, d_k_cache[L.sub_idx], d_v_cache[L.sub_idx]);
+                    }
+                }
+                cu.cuStreamSynchronize(st);
+
+                // ---- Stage 2: Partition VRAM vs CPU/NVMe experts & Group by Expert ID ----
+                for (int e = 0; e < Q4_N_EXP; ++e) exp_buckets[e].clear();
+                uint8_t tok_has_vram[PREFILL_BATCH_MAX]{};
+                uint8_t tok_has_cpu[PREFILL_BATCH_MAX]{};
+                bool any_cpu = false;
+
+                for (int t = 0; t < B; ++t) {
+                    const uint8_t* pkg = h_b_route + (size_t)t * ROUTE_PKG_BYTES;
+                    const int32_t* ids = (const int32_t*)(pkg + Q4_N_EMBD * sizeof(float));
+                    const float*   ws  = (const float*)(pkg + Q4_N_EMBD * sizeof(float) + 8 * sizeof(int32_t));
+
+                    VramExpDesc vd{};
+                    vd.gate_type = (int)L.gate_type; vd.up_type = (int)L.up_type; vd.down_type = (int)L.down_type;
+                    vd.gate_rb = L.gate_rb; vd.up_rb = L.up_rb; vd.down_rb = L.down_rb;
+                    vd.count = 0;
+
+                    for (int k = 0; k < Q4_TOP_K; ++k) {
+                        int eid = ids[k];
+                        float w = ws[k];
+                        ExpertLoc& ex = L.experts[eid];
+                        if (ex.tier == 0) {
+                            int vc = vd.count++;
+                            vd.gate_ptr[vc] = ex.vram_gate;
+                            vd.up_ptr[vc]   = ex.vram_up;
+                            vd.down_ptr[vc] = ex.vram_down;
+                            vd.weight[vc]   = w;
+                            if (ex.vram_lru_slot >= 0) vram_lru_ref[ex.vram_lru_slot] = 1;
+                            stat_vram_hits++;
+                        } else {
+                            exp_buckets[eid].push_back({ t, w });
+                            tok_has_cpu[t] = 1;
+                            any_cpu = true;
+                            if (ex.tier == 1) {
+                                stat_ram_hits++;
+                                if (ex.ram_lru_slot >= 0) lru_ref[ex.ram_lru_slot] = 1;
+                                if (ex.is_static_ram && ex.ram_hits < 65535) ex.ram_hits++;
+                            } else {
+                                stat_nvme_hits++;
+                            }
+                        }
+                    }
+
+                    // Queue VRAM experts on GPU immediately (overlaps with CPU/NVMe work!)
+                    if (vd.count > 0) {
+                        tok_has_vram[t] = 1;
+                        CUdeviceptr pxq = d_b_xq      + (size_t)t * XQ_ROW_BYTES;
+                        CUdeviceptr pvr = d_b_fo_vram + (size_t)t * Q4_N_EMBD * sizeof(float);
+                        void* agu[] = { &vd, &pxq, &d_vram_hq };
+                        launch(fn_moe_vram_gu, Q4_FFN_DIM / 32, (unsigned)vd.count, 256, agu);
+                        void* ad[] = { &vd, &d_vram_hq, &pvr };
+                        launch(fn_moe_vram_down, Q4_N_EMBD / 4, 1, 128, ad);
+                    }
+                }
+
+                if (any_cpu) {
+                    // Zero per-thread output accumulators & quantize all B tokens' xn in parallel on SpinPool
+                    constexpr int NB_IN  = Q4_N_EMBD >> 8;
+                    constexpr int NB_FFN = Q4_FFN_DIM >> 8;
+                    const int nt = std::max(1, pool.n_threads);
+                    const size_t fo_stride = (size_t)B * Q4_N_EMBD;
+                    pool.run([&](int tid, int n_t) {
+                        std::memset(b_thr_fo.data() + (size_t)tid * PREFILL_BATCH_MAX * Q4_N_EMBD, 0, fo_stride * sizeof(float));
+                        for (int t = tid; t < B; t += n_t) {
+                            if (!tok_has_cpu[t]) continue;
+                            const float* xn_t = (const float*)(h_b_route + (size_t)t * ROUTE_PKG_BYTES);
+                            quantize_row_q8_K_avx2(xn_t, b_xq_buf.data() + (size_t)t * NB_IN, Q4_N_EMBD);
+                        }
+                    });
+
+                    // Separate unique active CPU experts into RAM vs NVMe
+                    int ram_eids[Q4_N_EXP], nvme_eids[Q4_N_EXP];
+                    int n_ram_e = 0, n_nvme_e = 0;
+                    for (int e = 0; e < Q4_N_EXP; ++e) {
+                        if (exp_buckets[e].empty()) continue;
+                        if (L.experts[e].tier == 1) ram_eids[n_ram_e++] = e;
+                        else nvme_eids[n_nvme_e++] = e;
+                    }
+
+                    // Single-thread expert kernel (ZERO barriers inside an expert; parallelized ACROSS experts!)
+                    auto run_expert_on_thread = [&](int tid, int eid) {
+                        const auto& grp = exp_buckets[eid];
+                        int M = (int)grp.size();
+                        const ExpertLoc& ex = L.experts[eid];
+                        const CpuBlockQ8K* xs[PREFILL_BATCH_MAX];
+                        for (int m = 0; m < M; ++m) xs[m] = b_xq_buf.data() + (size_t)grp[m].t * NB_IN;
+
+                        float* my_h = b_thr_h.data() + (size_t)tid * PREFILL_BATCH_MAX * Q4_FFN_DIM;
+                        CpuBlockQ8K* my_hq = b_thr_hq.data() + (size_t)tid * PREFILL_BATCH_MAX * NB_FFN;
+                        float* my_fo = b_thr_fo.data() + (size_t)tid * PREFILL_BATCH_MAX * Q4_N_EMBD;
+
+                        float g_out[PREFILL_BATCH_MAX], u_out[PREFILL_BATCH_MAX];
+                        for (int r = 0; r < Q4_FFN_DIM; ++r) {
+                            if (r + 2 < Q4_FFN_DIM) {
+                                _mm_prefetch((const char*)(ex.host_gate + (size_t)(r + 2) * L.gate_rb), _MM_HINT_T0);
+                                _mm_prefetch((const char*)(ex.host_up   + (size_t)(r + 2) * L.up_rb),   _MM_HINT_T0);
+                            }
+                            cpu_dot_quant_batch(L.gate_type, ex.host_gate + (size_t)r * L.gate_rb, xs, M, Q4_N_EMBD, g_out);
+                            cpu_dot_quant_batch(L.up_type,   ex.host_up   + (size_t)r * L.up_rb,   xs, M, Q4_N_EMBD, u_out);
+                            for (int m = 0; m < M; ++m) {
+                                my_h[(size_t)m * Q4_FFN_DIM + r] = fast_silu(g_out[m]) * u_out[m];
+                            }
+                        }
+
+                        const CpuBlockQ8K* hqs[PREFILL_BATCH_MAX];
+                        for (int m = 0; m < M; ++m) {
+                            quantize_row_q8_K_avx2(my_h + (size_t)m * Q4_FFN_DIM, my_hq + (size_t)m * NB_FFN, Q4_FFN_DIM);
+                            hqs[m] = my_hq + (size_t)m * NB_FFN;
+                        }
+
+                        float d_out[PREFILL_BATCH_MAX];
+                        for (int r = 0; r < Q4_N_EMBD; ++r) {
+                            if (r + 4 < Q4_N_EMBD) {
+                                _mm_prefetch((const char*)(ex.host_down + (size_t)(r + 4) * L.down_rb), _MM_HINT_T0);
+                            }
+                            cpu_dot_quant_batch(L.down_type, ex.host_down + (size_t)r * L.down_rb, hqs, M, Q4_FFN_DIM, d_out);
+                            for (int m = 0; m < M; ++m) {
+                                my_fo[(size_t)grp[m].t * Q4_N_EMBD + r] += grp[m].w * d_out[m];
+                            }
+                        }
+                    };
+
+                    auto run_expert_list_parallel = [&](const int* eids, int count) {
+                        if (count <= 0) return;
+                        std::atomic<int> cur{0};
+                        pool.run([&](int tid, int) {
+                            while (true) {
+                                int idx = cur.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= count) break;
+                                run_expert_on_thread(tid, eids[idx]);
+                            }
+                        });
+                    };
+
+                    // Ping-pong double-buffered NVMe DMA (2 banks of 12 events) overlapped with parallel CPU compute!
+                    const int nvme_max_chunk = (use_pack && h_pack_io != INVALID_HANDLE_VALUE) ? 12 : 4;
+                    AsyncNvmeBatch nvme_batch[2];
+                    int cur_bank = 0;
+                    int nvme_pos = 0;
+                    int nvme_inflight = 0;
+                    if (n_nvme_e > 0) {
+                        nvme_inflight = std::min(nvme_max_chunk, n_nvme_e);
+                        start_nvme_reads(il, nvme_eids, nvme_inflight, nvme_batch[cur_bank], cur_bank * 12);
+                    }
+
+                    // Compute ALL RAM experts in parallel while NVMe Bank 0 is in flight!
+                    run_expert_list_parallel(ram_eids, n_ram_e);
+
+                    while (nvme_inflight > 0) {
+                        if (nvme_batch[cur_bank].n_io > 0) {
+                            WaitForMultipleObjects(nvme_batch[cur_bank].n_io, nvme_batch[cur_bank].wait_ev, TRUE, INFINITE);
+                        }
+                        int done_start = nvme_pos;
+                        int done_cnt   = nvme_inflight;
+                        nvme_pos += done_cnt;
+                        nvme_inflight = 0;
+
+                        // Immediately kick NEXT NVMe chunk on the OTHER bank before computing this chunk!
+                        int next_bank = cur_bank ^ 1;
+                        if (nvme_pos < n_nvme_e) {
+                            nvme_inflight = std::min(nvme_max_chunk, n_nvme_e - nvme_pos);
+                            start_nvme_reads(il, nvme_eids + nvme_pos, nvme_inflight, nvme_batch[next_bank], next_bank * 12);
+                        }
+
+                        run_expert_list_parallel(nvme_eids + done_start, done_cnt);
+                        cur_bank = next_bank;
+                    }
+
+                    // Reduce per-thread accumulators into h_b_fo_cpu in parallel
+                    pool.run([&](int tid, int n_t) {
+                        size_t s0 = (fo_stride * (size_t)tid) / (size_t)n_t;
+                        size_t s1 = (fo_stride * (size_t)(tid + 1)) / (size_t)n_t;
+                        const float* base0 = b_thr_fo.data();
+                        for (size_t i = s0; i < s1; ++i) {
+                            float acc = base0[i];
+                            for (int k = 1; k < nt; ++k) {
+                                acc += base0[(size_t)k * PREFILL_BATCH_MAX * Q4_N_EMBD + i];
+                            }
+                            h_b_fo_cpu[i] = acc;
+                        }
+                    });
+
+                    cu.cuMemcpyHtoDAsync_v2(d_b_fo_cpu, h_b_fo_cpu, fo_stride * sizeof(float), st);
+                }
+
+                // ---- Stage 3: GPU Combine + Residual Write for all B tokens ----
+                for (int t = 0; t < B; ++t) {
+                    CUdeviceptr pfo  = d_b_fo      + (size_t)t * Q4_N_EMBD * sizeof(float);
+                    CUdeviceptr psg  = d_b_sg      + (size_t)t * sizeof(float);
+                    CUdeviceptr pvr  = d_b_fo_vram + (size_t)t * Q4_N_EMBD * sizeof(float);
+                    CUdeviceptr pcp  = d_b_fo_cpu  + (size_t)t * Q4_N_EMBD * sizeof(float);
+                    int hv = tok_has_vram[t] ? 1 : 0;
+                    int hc = tok_has_cpu[t] ? 1 : 0;
+                    void* ac[] = { &pfo, &psg, &pvr, &pcp, &hv, &hc };
+                    launch(fn_moe_combine, Q4_N_EMBD / 256, 1, 256, ac);
+                    if (il == 0 || il == Q4_N_LAYERS - 1) {
+                        CUdeviceptr pr   = d_b_r   + (size_t)t * Q4_HC_DIM * sizeof(float);
+                        CUdeviceptr pinj = d_b_inj + (size_t)t * Q4_HC * sizeof(float);
+                        void* aw[] = { &pr, &pfo, &pinj };
+                        launch(fn_gr_write, 4, 1, 256, aw);
+                    }
+                }
+            }
+
+            // 3. If final chunk and logits requested, run Output HC + LM Head on token B - 1
+            if (chunk_need_logits && !(cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
+                cu.cuMemcpyDtoDAsync_v2(d_r, d_b_r + (size_t)(B - 1) * Q4_HC_DIM * sizeof(float),
+                                        Q4_HC_DIM * sizeof(float), st);
+                if (temp <= 0.0f || !rng) {
+                    if (!lm_graph_greedy) {
+                        cu.check(cu.cuStreamBeginCapture_v2(st, 2), "begin lm capture");
+                        CUdeviceptr nullp = 0;
+                        void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
+                        launch(fn_gr_norm_quant, 4, 1, 256, a1);
+                        gemv(out_hc_down, d_gr_xn, d_xq_hc, d_gr_lo);
+                        void* a2[] = { &d_gr_lo, &d_gr_lo, &d_xq_lo, &nullp, &zero, &one };
+                        launch(fn_gr_split_silu_quant, 1, 1, 256, a2);
+                        gemv(out_hc_up, d_gr_lo, d_xq_lo, d_gr_gate);
+                        void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
+                        launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
+                        gemv(out_weight, d_xn, d_xq, d_logits);
+                        int nv = Q4_VOCAB;
+                        void* am[] = { &d_logits, &nv, &d_argmax };
+                        launch(fn_argmax, 1, 1, 256, am);
+                        cu.cuMemcpyDtoHAsync_v2(h_argmax, d_argmax, sizeof(int32_t), st);
+                        CUgraph g = nullptr;
+                        cu.check(cu.cuStreamEndCapture(st, &g), "end lm capture");
+                        cu.check(cu.cuGraphInstantiateWithFlags(&lm_graph_greedy, g, 0), "inst lm graph");
+                        cu.cuGraphDestroy(g);
+                    }
+                    cu.check(cu.cuGraphLaunch(lm_graph_greedy, st), "launch lm graph");
+                    cu.cuStreamSynchronize(st);
+                    out_tok = h_argmax[0];
+                } else {
+                    CUdeviceptr nullp = 0;
+                    void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
+                    launch(fn_gr_norm_quant, 4, 1, 256, a1);
+                    gemv(out_hc_down, d_gr_xn, d_xq_hc, d_gr_lo);
+                    void* a2[] = { &d_gr_lo, &d_gr_lo, &d_xq_lo, &nullp, &zero, &one };
+                    launch(fn_gr_split_silu_quant, 1, 1, 256, a2);
+                    gemv(out_hc_up, d_gr_lo, d_xq_lo, d_gr_gate);
+                    void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
+                    launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
+                    gemv(out_weight, d_xn, d_xq, d_logits);
+                    cu.cuMemcpyDtoHAsync_v2(h_logits, d_logits, Q4_VOCAB * sizeof(float), st);
+                    cu.cuStreamSynchronize(st);
+                    out_tok = sample_top_k_p(h_logits, Q4_VOCAB, temp, top_k, top_p, *rng);
+                }
+            }
+            c0 += B;
+        }
+        return out_tok;
+    }
+
     int32_t sample_top_k_p(const float* logits, int n, float temp, int top_k, float top_p, std::mt19937& rng) {
         int k = std::min(std::max(top_k, 1), n);
         std::vector<std::pair<float, int32_t>> top;
@@ -1816,6 +2236,10 @@ public:
         if (h_logits) cu.cuMemFreeHost(h_logits);
         if (h_argmax) cu.cuMemFreeHost(h_argmax);
         if (h_pos) cu.cuMemFreeHost(h_pos);
+        if (h_b_route) cu.cuMemFreeHost(h_b_route);
+        if (h_b_r) cu.cuMemFreeHost(h_b_r);
+        if (h_b_fo_cpu) cu.cuMemFreeHost(h_b_fo_cpu);
+        if (h_b_pos) cu.cuMemFreeHost(h_b_pos);
         if (ev_route) cu.cuEventDestroy_v2(ev_route);
         if (st_copy) cu.cuStreamDestroy_v2(st_copy);
         if (st) cu.cuStreamDestroy_v2(st);

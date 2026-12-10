@@ -582,18 +582,22 @@ class OpenAIServer {
 
         std::mt19937 rng(seed + (uint32_t)rid);
         auto t_pf0 = std::chrono::steady_clock::now();
-        int32_t next_tok = 0;
-        bool pf_aborted = false;
-        for (size_t i = start_idx; i < prompt_ids.size(); ++i) {
-            if (stop_flag.load(std::memory_order_relaxed)) { pf_aborted = true; break; }
-            bool last = (i + 1 == prompt_ids.size());
-            next_tok = eng.forward_token(prompt_ids[i], pos++, last, temp, top_p, top_k, &rng);
-            cached_tokens.push_back(prompt_ids[i]);
-        }
-        if (!pf_aborted) cached_prompt_text = prompt_text;
-        else cached_prompt_text.clear();
-        auto t_pf1 = std::chrono::steady_clock::now();
         size_t pf_new = prompt_ids.size() - start_idx;
+        int32_t next_tok = eng.forward_prefill_batch(
+            prompt_ids.data() + start_idx, (int)pf_new, pos, true,
+            temp, top_p, top_k, &rng, &stop_flag);
+        bool pf_aborted = stop_flag.load(std::memory_order_relaxed);
+        if (!pf_aborted) {
+            pos += (int)pf_new;
+            cached_tokens.insert(cached_tokens.end(), prompt_ids.begin() + (ptrdiff_t)start_idx, prompt_ids.end());
+            cached_prompt_text = prompt_text;
+        } else {
+            cached_tokens.clear();
+            cached_prompt_text.clear();
+            eng.reset_state();
+            pos = 0;
+        }
+        auto t_pf1 = std::chrono::steady_clock::now();
 
         std::string full_content;
         std::string full_reasoning;
