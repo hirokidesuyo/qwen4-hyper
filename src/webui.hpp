@@ -500,9 +500,9 @@ function openModelModal() {
   showMdlMsg('', '');
   if (lastHealth) {
     if (!$('inScanDir').value && lastHealth.models_dir) $('inScanDir').value = lastHealth.models_dir;
-    if (!$('inModelPath').value && lastHealth.model_path) $('inModelPath').value = lastHealth.model_path;
-    if (!$('inPackPath').value && lastHealth.pack_path) $('inPackPath').value = lastHealth.pack_path;
-    if (!$('inProfPath').value && lastHealth.profile_path) $('inProfPath').value = lastHealth.profile_path;
+    $('inModelPath').value = lastHealth.model_path || '';
+    $('inPackPath').value = lastHealth.pack_path || '';
+    $('inProfPath').value = lastHealth.profile_path || '';
     if (lastHealth.max_ctx) $('inMaxCtx').value = lastHealth.max_ctx;
     if (lastHealth.threads) $('inThreads').value = lastHealth.threads;
   }
@@ -539,7 +539,9 @@ async function doScan() {
         const isSharded = !!m.sharded || /-00001-of-\d+\.gguf$/i.test(m.name || '');
         it.innerHTML = `<div><div style="font-weight:600">${escHtml(m.name)}</div><div style="font-size:11px;color:var(--muted);word-break:break-all">${escHtml(m.path)}</div></div><div style="white-space:nowrap;font-size:11px;color:var(--muted)">${gb} GB${isSharded ? ' (sharded)' : ''}</div>`;
         it.onclick = () => {
+          const prev = $('inModelPath').value;
           $('inModelPath').value = m.path;
+          if (prev && prev !== m.path) $('inPackPath').value = '';
           list.querySelectorAll('.scan-item').forEach(x => x.classList.remove('sel'));
           it.classList.add('sel');
         };
@@ -548,6 +550,13 @@ async function doScan() {
     }
     const chips = $('packChips');
     chips.innerHTML = '';
+    const bClr = document.createElement('button');
+    bClr.type = 'button';
+    bClr.className = 'btn-sec';
+    bClr.style.cssText = 'padding:2px 7px;font-size:11px;margin-right:4px';
+    bClr.textContent = 'None';
+    bClr.onclick = () => { $('inPackPath').value = ''; };
+    chips.appendChild(bClr);
     (d.packs || []).forEach(p => {
       const b = document.createElement('button');
       b.type = 'button';

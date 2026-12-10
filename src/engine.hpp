@@ -816,6 +816,34 @@ public:
             if (valid) std::memcpy(pack_off, hdr + 8, sizeof(pack_off));
             _aligned_free(hdr);
             if (!valid) { CloseHandle(h); return false; }
+            // Verify pack file matches the currently loaded GGUF (total size + expert (0,0) bytes)
+            uint64_t expected_bytes = PACK_HDR_BYTES;
+            for (int l = 0; l < Q4_N_LAYERS; ++l) {
+                size_t tot = (layers[l].gate_exp_bytes + layers[l].up_exp_bytes + layers[l].down_exp_bytes + 4095) & ~size_t(4095);
+                expected_bytes += (uint64_t)Q4_N_EXP * (uint64_t)tot;
+            }
+            LARGE_INTEGER fsz{};
+            bool size_ok = GetFileSizeEx(h, &fsz) && (uint64_t)fsz.QuadPart == expected_bytes;
+            bool data_ok = false;
+            if (size_ok && pack_off[0][0] >= PACK_HDR_BYTES && pack_off[0][0] + 4096ull <= (uint64_t)fsz.QuadPart) {
+                uint8_t* probe = (uint8_t*)_aligned_malloc(4096, 4096);
+                OVERLAPPED ovp{}; ovp.hEvent = io_events[0]; ResetEvent(io_events[0]);
+                ovp.Offset = (DWORD)(pack_off[0][0] & 0xFFFFFFFFull);
+                ovp.OffsetHigh = (DWORD)(pack_off[0][0] >> 32);
+                DWORD pgot = 0;
+                BOOL pok = ReadFile(h, probe, 4096, &pgot, &ovp);
+                if (!pok && GetLastError() == ERROR_IO_PENDING) GetOverlappedResult(h, &ovp, &pgot, TRUE);
+                size_t cmp_len = std::min<size_t>(4096, layers[0].gate_exp_bytes);
+                data_ok = (pgot >= cmp_len && std::memcmp(probe, layers[0].experts[0].host_gate, cmp_len) == 0);
+                _aligned_free(probe);
+            }
+            if (!size_ok || !data_ok) {
+                CloseHandle(h);
+                throw std::runtime_error(
+                    "Pack file mismatch: '" + cfg.pack_path +
+                    "' does not match this GGUF model (different model or quantization). "
+                    "Clear Pack Path or choose the matching .pack file.");
+            }
             h_pack_io = h;
             use_pack = true;
             return true;
