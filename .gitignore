@@ -1,0 +1,30 @@
+# Build outputs
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.cubin
+*.ptx
+*.fatbin
+
+# Model weights, expert packs, and profiles
+*.gguf
+*.pack
+*.pack.tmp
+
+# Logs and temporary benchmark outputs
+*.log
+_tmp_*
+bench_*.txt
+prof*.txt
+final_bench_*.txt
+build_out.txt
+build_err.txt
+
+# Editor / OS files
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
