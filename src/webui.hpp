@@ -334,9 +334,24 @@ function renderMarkdown(src) {
   return html.replace(/\x00BLOCK(\d+)\x00/g, (_, idx) => blocks[+idx]);
 }
 
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+  }
+  return Promise.resolve(fallbackCopy(text));
+}
+function fallbackCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(ta);
+  ta.focus(); ta.select();
+  try { document.execCommand('copy'); } catch {}
+  document.body.removeChild(ta);
+}
 window.copyCode = btn => {
   const code = btn.closest('pre').querySelector('code').textContent;
-  navigator.clipboard.writeText(code);
+  copyText(code);
   btn.textContent = 'Copied!';
   setTimeout(() => btn.textContent = 'Copy', 1200);
 };
@@ -458,7 +473,7 @@ function renderMessages() {
     if (m.stats) meta.innerHTML += `<span>${escHtml(m.stats)}</span>`;
     const bCopy = document.createElement('button');
     bCopy.textContent = 'Copy';
-    bCopy.onclick = () => { navigator.clipboard.writeText(m.content || ''); bCopy.textContent = 'Copied'; setTimeout(() => bCopy.textContent = 'Copy', 1000); };
+    bCopy.onclick = () => { copyText(m.content || ''); bCopy.textContent = 'Copied'; setTimeout(() => bCopy.textContent = 'Copy', 1000); };
     meta.appendChild(bCopy);
     if (m.role === 'assistant' && idx === c.messages.length - 1 && !aborter) {
       const bRegen = document.createElement('button');
@@ -651,23 +666,37 @@ You have access to the following web tools:
 1. web_search: Search the web for up-to-date information. Arguments: {"query": "search query", "max_results": 5}
 2. web_fetch: Fetch and read the text content of a webpage URL. Arguments: {"url": "https://..."}
 
-When you need current facts, web pages, or verification, output ONLY a tool call in this exact format and wait for the result:
+When you need current facts, web pages, or verification, output ONLY a tool call in this exact JSON format and wait for the result:
 <tool_call>
 {"name": "web_search", "arguments": {"query": "..."}}
 </tool_call>
-Do not fabricate search results. After receiving <tool_response>, answer the user clearly and cite source URLs as markdown links.`;
+Do not fabricate search results. After receiving <tool_response> (typically 1-2 tool calls), write a complete, helpful final answer in the user's language with markdown source links.`;
 
 function parseToolCall(text) {
-  const m = text.match(/<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|$)/);
+  const m = text.match(/<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|$)/i);
   if (!m) return null;
   const raw = m[1].trim();
+  // 1. JSON format: {"name": "...", "arguments": {...}}
   const s = raw.indexOf('{'), e = raw.lastIndexOf('}');
-  if (s < 0 || e <= s) return null;
-  try {
-    const j = JSON.parse(raw.slice(s, e + 1));
-    if (!j.name) return null;
-    return { name: j.name, args: j.arguments || j.args || {}, fullMatch: m[0], rawJson: raw.slice(s, e + 1) };
-  } catch { return null; }
+  if (s >= 0 && e > s) {
+    try {
+      const j = JSON.parse(raw.slice(s, e + 1));
+      if (j.name) {
+        return { name: String(j.name).trim(), args: j.arguments || j.args || {}, fullMatch: m[0], rawJson: raw.slice(s, e + 1) };
+      }
+    } catch {}
+  }
+  // 2. Qwen native XML format: <function=web_search><parameter=query>...</parameter></function>
+  const fm = raw.match(/<function\s*=\s*([a-zA-Z0-9_.-]+)\s*>/i);
+  if (fm) {
+    const name = fm[1].trim();
+    const args = {};
+    const re = /<parameter\s*=\s*([a-zA-Z0-9_.-]+)\s*>([\s\S]*?)<\/parameter>/gi;
+    let pm;
+    while ((pm = re.exec(raw)) !== null) args[pm[1].trim()] = pm[2].trim();
+    return { name, args, fullMatch: m[0], rawJson: JSON.stringify({ name, arguments: args }) };
+  }
+  return null;
 }
 
 async function execWebTool(tc, signal) {
@@ -733,7 +762,7 @@ async function sendCurrent() {
         top_k: Number(cfg.topK),
         enable_thinking: !!cfg.think
       };
-      if (cfg.web) payload.stop = ['</tool_call>'];
+      if (cfg.web && round + 1 < maxRounds) payload.stop = ['</tool_call>'];
       if (Number(cfg.maxTok) > 0) payload.max_tokens = Number(cfg.maxTok);
 
       const resp = await fetch('/v1/chat/completions', {
@@ -786,7 +815,9 @@ async function sendCurrent() {
 
       const tc = cfg.web ? parseToolCall(turnContent) : null;
       if (!tc || round + 1 >= maxRounds) {
-        asst.content = turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, '').trim();
+        asst.content = tc
+          ? turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim()
+          : turnContent.trim();
         break;
       }
 
