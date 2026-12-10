@@ -797,7 +797,8 @@ async function sendCurrent() {
   let tokCount = 0, decodeMs = 0;
 
   try {
-    const maxRounds = cfg.web ? 3 : 1;
+    let maxRounds = cfg.web ? 3 : 1;
+    let forcedFinal = false;
     for (let round = 0; round < maxRounds; round++) {
       let turnContent = '', turnRaw = '';
       if (round > 0) $('liveStat').textContent = 'Prefilling tool result...';
@@ -866,12 +867,26 @@ async function sendCurrent() {
       tokCount += turnTok;
 
       const tc = cfg.web ? parseToolCall(turnContent) : null;
-      if (!tc || round + 1 >= maxRounds) {
-        asst.content = tc
-          ? turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim()
-          : turnContent.trim();
+      if (!tc) {
+        asst.content = turnContent.trim();
         asst.apiTurns.push({ role: 'assistant', content: turnRaw || asst.content });
         break;
+      }
+      if (round + 1 >= maxRounds) {
+        const cleaned = turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim();
+        if (cleaned || forcedFinal) {
+          asst.content = cleaned || turnContent.trim();
+          asst.apiTurns.push({ role: 'assistant', content: turnRaw || asst.content });
+          break;
+        }
+        // Model still tried a tool call on the final round -> force a final answer turn
+        forcedFinal = true;
+        const asstTurn = { role: 'assistant', content: turnRaw || `<tool_call>\n${tc.rawJson}\n</tool_call>` };
+        const userTurn = { role: 'user', content: '<tool_response>\nTool limit reached. No further tool calls are allowed. Please write your final answer to the user now based on the information already gathered.\n</tool_response>' };
+        apiMsgs.push(asstTurn, userTurn);
+        asst.apiTurns.push(asstTurn, userTurn);
+        maxRounds++;
+        continue;
       }
 
       const tRec = { name: tc.name, arg: tc.args.query || tc.args.url || '', status: 'running', items: [], summary: '' };
@@ -894,8 +909,11 @@ async function sendCurrent() {
       }
       renderMessages();
 
+      const finalHint = (round + 2 >= maxRounds)
+        ? '\n\n[Note: This was the last tool call. Do NOT call any more tools; write your complete final answer to the user now.]'
+        : '';
       const asstTurn = { role: 'assistant', content: turnRaw || `<tool_call>\n${tc.rawJson}\n</tool_call>` };
-      const userTurn = { role: 'user', content: `<tool_response>\n${toolRespText}\n</tool_response>` };
+      const userTurn = { role: 'user', content: `<tool_response>\n${toolRespText}${finalHint}\n</tool_response>` };
       apiMsgs.push(asstTurn, userTurn);
       asst.apiTurns.push(asstTurn, userTurn);
       if (asst.reasoning) asst.reasoning += '\n\n';

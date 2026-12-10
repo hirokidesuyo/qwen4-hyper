@@ -189,6 +189,9 @@ inline std::string html_to_text(const std::string& html, size_t max_chars = 6000
             if (low.compare(i, 6, "<style") == 0) { skip_block(i, "</style>"); continue; }
             if (low.compare(i, 9, "<noscript") == 0) { skip_block(i, "</noscript>"); continue; }
             if (low.compare(i, 4, "<svg") == 0) { skip_block(i, "</svg>"); continue; }
+            if (low.compare(i, 4, "<nav") == 0 && (i + 4 >= low.size() || low[i + 4] == '>' || std::isspace((unsigned char)low[i + 4]))) { skip_block(i, "</nav>"); continue; }
+            if (low.compare(i, 7, "<header") == 0 && (i + 7 >= low.size() || low[i + 7] == '>' || std::isspace((unsigned char)low[i + 7]))) { skip_block(i, "</header>"); continue; }
+            if (low.compare(i, 7, "<footer") == 0 && (i + 7 >= low.size() || low[i + 7] == '>' || std::isspace((unsigned char)low[i + 7]))) { skip_block(i, "</footer>"); continue; }
             if (low.compare(i, 5, "<head") == 0 && (i + 5 >= low.size() || low[i + 5] == '>' || std::isspace((unsigned char)low[i + 5]))) {
                 skip_block(i, "</head>");
                 continue;
