@@ -11,6 +11,10 @@ R"Q4HTML(<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#161b22">
 <title>Qwen4-Hyper Chat</title>
 <style>
 :root {
@@ -62,7 +66,7 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
 
 /* Main area */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100%; }
-.topbar { height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--bg2); display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.topbar { min-height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) calc(16px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left)); border-bottom: 1px solid var(--border); background: var(--bg2); display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .icon-btn { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--muted); }
 .icon-btn:hover { background: var(--bg3); color: var(--text); }
 .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
@@ -161,12 +165,12 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
 #modelName { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-wrap { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
 @media (max-width: 768px) {
-  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(82vw, 300px); height: 100%; height: 100dvh; margin-left: 0; transform: translateX(0); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.5); padding-bottom: env(safe-area-inset-bottom); }
+  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(82vw, 300px); height: 100%; height: 100dvh; margin-left: 0; transform: translateX(0); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.5); padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
   .sidebar.hidden { margin-left: 0; transform: translateX(-105%); pointer-events: none; }
   .sb-close { display: flex; }
   .sb-settings { max-height: 58%; -webkit-overflow-scrolling: touch; }
   .sb-del { opacity: .85; }
-  .topbar { height: 50px; padding: 0 10px; gap: 8px; }
+  .topbar { min-height: calc(50px + env(safe-area-inset-top)); height: auto; padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left)); gap: 8px; }
   .brand-btn { padding: 5px 8px; font-size: 12.5px; max-width: 52vw; }
   .pills { gap: 4px; flex-wrap: nowrap; }
   .pills .hide-sm { display: none; }
@@ -177,14 +181,14 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
   .empty h1 { font-size: 20px; }
   .bubble { max-width: 96%; padding: 10px 12px; }
   .md table { display: block; overflow-x: auto; }
-  .composer-wrap { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .composer-wrap { padding: 8px calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left)); }
   .composer { gap: 8px; }
   .composer textarea { font-size: 16px; padding: 10px 12px; min-height: 44px; }
   .btn-send { height: 44px; padding: 0 14px; font-size: 14px; }
   .hint .hide-sm { display: none; }
   .hint { justify-content: flex-end; }
-  .modal-bg { padding: 10px; }
-  .modal { padding: 14px; max-height: 88dvh; }
+  .modal-bg { padding: calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left)); }
+  .modal { padding: 14px; max-height: calc(88dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .modal input, .modal select { font-size: 16px; }
   .grid4 { grid-template-columns: repeat(2, 1fr); }
 }
