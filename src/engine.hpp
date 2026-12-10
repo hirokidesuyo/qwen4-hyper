@@ -269,7 +269,7 @@ public:
     float       cpu_h[8][Q4_FFN_DIM];
 
     // Batched Prefill (Expert-Grouped GEMM) scratch buffers (lazily allocated)
-    static constexpr int PREFILL_BATCH_MAX = 128;
+    static constexpr int PREFILL_BATCH_MAX = 256;
     static constexpr size_t XQ_ROW_BYTES = (Q4_N_EMBD / 32) * 36;
     bool        prefill_bufs_ready = false;
     CUdeviceptr d_b_r = 0, d_b_ple = 0, d_b_fo = 0, d_b_sg = 0, d_b_inj = 0;
@@ -1810,7 +1810,14 @@ public:
 
         struct ExpTokRef { int t; float w; };
         std::vector<ExpTokRef> exp_buckets[Q4_N_EXP];
-        for (int e = 0; e < Q4_N_EXP; ++e) exp_buckets[e].reserve(8);
+        for (int e = 0; e < Q4_N_EXP; ++e) exp_buckets[e].reserve(16);
+
+        using clk = std::chrono::steady_clock;
+        auto to_ms = [](clk::time_point a, clk::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        double pf_s1_ms = 0, pf_ram_ms = 0, pf_nvme_wait_ms = 0, pf_nvme_cpu_ms = 0, pf_s3_ms = 0;
+        int pf_ram_e_tot = 0, pf_nvme_e_tot = 0, pf_chunks = 0;
 
         while (c0 < n_tok) {
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
@@ -1877,6 +1884,7 @@ public:
                 }
 
                 // ---- Stage 1: GPU Attention/GDN + Router + Shared Expert for all B tokens (ZERO host syncs!) ----
+                auto ts1_0 = clk::now();
                 for (int t = 0; t < B; ++t) {
                     CUdeviceptr pr   = d_b_r   + (size_t)t * Q4_HC_DIM * sizeof(float);
                     CUdeviceptr pfo  = d_b_fo  + (size_t)t * Q4_N_EMBD * sizeof(float);
@@ -1911,6 +1919,7 @@ public:
                     }
                 }
                 cu.cuStreamSynchronize(st);
+                pf_s1_ms += to_ms(ts1_0, clk::now());
 
                 // ---- Stage 2: Partition VRAM vs CPU/NVMe experts & Group by Expert ID ----
                 for (int e = 0; e < Q4_N_EXP; ++e) exp_buckets[e].clear();
@@ -2056,13 +2065,19 @@ public:
                         start_nvme_reads(il, nvme_eids, nvme_inflight, nvme_batch[cur_bank], cur_bank * 12);
                     }
 
+                    pf_ram_e_tot += n_ram_e;
+                    pf_nvme_e_tot += n_nvme_e;
                     // Compute ALL RAM experts in parallel while NVMe Bank 0 is in flight!
+                    auto tram0 = clk::now();
                     run_expert_list_parallel(ram_eids, n_ram_e);
+                    pf_ram_ms += to_ms(tram0, clk::now());
 
                     while (nvme_inflight > 0) {
+                        auto tnw0 = clk::now();
                         if (nvme_batch[cur_bank].n_io > 0) {
                             WaitForMultipleObjects(nvme_batch[cur_bank].n_io, nvme_batch[cur_bank].wait_ev, TRUE, INFINITE);
                         }
+                        pf_nvme_wait_ms += to_ms(tnw0, clk::now());
                         int done_start = nvme_pos;
                         int done_cnt   = nvme_inflight;
                         nvme_pos += done_cnt;
@@ -2075,7 +2090,9 @@ public:
                             start_nvme_reads(il, nvme_eids + nvme_pos, nvme_inflight, nvme_batch[next_bank], next_bank * 12);
                         }
 
+                        auto tnc0 = clk::now();
                         run_expert_list_parallel(nvme_eids + done_start, done_cnt);
+                        pf_nvme_cpu_ms += to_ms(tnc0, clk::now());
                         cur_bank = next_bank;
                     }
 
@@ -2161,6 +2178,12 @@ public:
                 }
             }
             c0 += B;
+            pf_chunks++;
+        }
+        if (pf_chunks > 0) {
+            std::fprintf(stderr, "[Prefill] tok=%d chunks=%d | gpu_s1=%.0fms ram_cpu=%.0fms nvme_wait=%.0fms nvme_cpu=%.0fms | uniq_exp: ram=%d nvme=%d\n",
+                         n_tok, pf_chunks, pf_s1_ms, pf_ram_ms, pf_nvme_wait_ms, pf_nvme_cpu_ms, pf_ram_e_tot, pf_nvme_e_tot);
+            std::fflush(stderr);
         }
         return out_tok;
     }
