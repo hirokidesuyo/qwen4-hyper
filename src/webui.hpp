@@ -707,7 +707,7 @@ When you need current facts, web pages, or verification, output ONLY a tool call
 <tool_call>
 {"name": "web_search", "arguments": {"query": "..."}}
 </tool_call>
-Do not fabricate search results. Usually 1 web_search is enough; only call web_fetch if snippets lack essential details. After receiving <tool_response>, write a complete, concise final answer in the user's language with markdown source links.`;
+Do not fabricate search results. You may call web_search or web_fetch as many times as needed to gather accurate information. Once you have enough information from <tool_response>, write a complete, clear final answer in the user's language with markdown source links.`;
 
 function parseToolCall(text) {
   const m = text.match(/<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|$)/i);
@@ -797,9 +797,7 @@ async function sendCurrent() {
   let tokCount = 0, decodeMs = 0;
 
   try {
-    let maxRounds = cfg.web ? 3 : 1;
-    let forcedFinal = false;
-    for (let round = 0; round < maxRounds; round++) {
+    for (let round = 0; ; round++) {
       let turnContent = '', turnRaw = '';
       if (round > 0) $('liveStat').textContent = 'Prefilling tool result...';
       const payload = {
@@ -811,7 +809,7 @@ async function sendCurrent() {
         top_k: Number(cfg.topK),
         enable_thinking: !!cfg.think
       };
-      if (cfg.web && round + 1 < maxRounds) payload.stop = ['</tool_call>'];
+      if (cfg.web) payload.stop = ['</tool_call>'];
       if (Number(cfg.maxTok) > 0) payload.max_tokens = Number(cfg.maxTok);
 
       const resp = await fetch('/v1/chat/completions', {
@@ -872,22 +870,6 @@ async function sendCurrent() {
         asst.apiTurns.push({ role: 'assistant', content: turnRaw || asst.content });
         break;
       }
-      if (round + 1 >= maxRounds) {
-        const cleaned = turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim();
-        if (cleaned || forcedFinal) {
-          asst.content = cleaned || turnContent.trim();
-          asst.apiTurns.push({ role: 'assistant', content: turnRaw || asst.content });
-          break;
-        }
-        // Model still tried a tool call on the final round -> force a final answer turn
-        forcedFinal = true;
-        const asstTurn = { role: 'assistant', content: turnRaw || `<tool_call>\n${tc.rawJson}\n</tool_call>` };
-        const userTurn = { role: 'user', content: '<tool_response>\nTool limit reached. No further tool calls are allowed. Please write your final answer to the user now based on the information already gathered.\n</tool_response>' };
-        apiMsgs.push(asstTurn, userTurn);
-        asst.apiTurns.push(asstTurn, userTurn);
-        maxRounds++;
-        continue;
-      }
 
       const tRec = { name: tc.name, arg: tc.args.query || tc.args.url || '', status: 'running', items: [], summary: '' };
       asst.tools.push(tRec);
@@ -909,11 +891,8 @@ async function sendCurrent() {
       }
       renderMessages();
 
-      const finalHint = (round + 2 >= maxRounds)
-        ? '\n\n[Note: This was the last tool call. Do NOT call any more tools; write your complete final answer to the user now.]'
-        : '';
       const asstTurn = { role: 'assistant', content: turnRaw || `<tool_call>\n${tc.rawJson}\n</tool_call>` };
-      const userTurn = { role: 'user', content: `<tool_response>\n${toolRespText}${finalHint}\n</tool_response>` };
+      const userTurn = { role: 'user', content: `<tool_response>\n${toolRespText}\n</tool_response>` };
       apiMsgs.push(asstTurn, userTurn);
       asst.apiTurns.push(asstTurn, userTurn);
       if (asst.reasoning) asst.reasoning += '\n\n';

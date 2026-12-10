@@ -410,6 +410,13 @@ inline std::vector<SearchItem> parse_bing_rss(const std::string& xml, int max_re
         std::string blk = xml.substr(a + 6, b - a - 6);
         std::string title = extract_tag(blk, "title");
         std::string link  = extract_tag(blk, "link");
+        // Unwrap Bing RSS redirect http://www.bing.com/apiclick.aspx?...&url=https%3a%2f%2f...
+        size_t up = link.find("url=");
+        if (up != std::string::npos && link.find("bing.com/apiclick") != std::string::npos) {
+            size_t ue = link.find('&', up + 4);
+            std::string dec = url_decode(link.substr(up + 4, ue == std::string::npos ? std::string::npos : ue - up - 4));
+            if (dec.rfind("http", 0) == 0) link = dec;
+        }
         std::string desc  = extract_tag(blk, "description");
         if (!link.empty() && !title.empty()) {
             items.push_back({ title, link, desc });

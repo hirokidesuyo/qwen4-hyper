@@ -405,6 +405,7 @@ class OpenAIServer {
 
     std::mutex eng_mtx;
     std::vector<int32_t> cached_tokens; // Strict invariant: cached_tokens.size() == (size_t)pos
+    std::string cached_prompt_text;     // Exact UTF-8/byte text corresponding to cached_tokens
     int pos = 0;
     std::atomic<uint64_t> req_counter{0};
     std::atomic<bool> loading{false};
@@ -533,7 +534,33 @@ class OpenAIServer {
         eng.cu.check(eng.cu.cuCtxSetCurrent(eng.ctx), "cuCtxSetCurrent");
         eng.pool.pin_core(0);
 
-        std::vector<int32_t> prompt_ids = eng.tok.encode(prompt_text);
+        // Prefix-match KV/GDN/BasinKV reuse:
+        // Compare exact prompt text prefix first to avoid BPE re-tokenization mismatches
+        // (e.g., generated "\n\n" tokens being split into "\n" + "\n" by encode()).
+        std::vector<int32_t> prompt_ids;
+        size_t start_idx = 0;
+        if (!cached_tokens.empty() && !cached_prompt_text.empty() &&
+            prompt_text.size() > cached_prompt_text.size() &&
+            prompt_text.compare(0, cached_prompt_text.size(), cached_prompt_text) == 0) {
+            std::vector<int32_t> suffix_ids = eng.tok.encode(prompt_text.substr(cached_prompt_text.size()));
+            if (!suffix_ids.empty()) {
+                prompt_ids = cached_tokens;
+                prompt_ids.insert(prompt_ids.end(), suffix_ids.begin(), suffix_ids.end());
+                start_idx = cached_tokens.size();
+            }
+        }
+        if (prompt_ids.empty()) {
+            prompt_ids = eng.tok.encode(prompt_text);
+            if (!cached_tokens.empty() && prompt_ids.size() > cached_tokens.size() &&
+                std::equal(cached_tokens.begin(), cached_tokens.end(), prompt_ids.begin())) {
+                start_idx = cached_tokens.size();
+            } else {
+                eng.reset_state();
+                cached_tokens.clear();
+                cached_prompt_text.clear();
+                pos = 0;
+            }
+        }
         if (prompt_ids.empty()) {
             send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Empty tokenized prompt\",\"type\":\"invalid_request_error\"}}");
             return;
@@ -541,17 +568,6 @@ class OpenAIServer {
         if ((int)prompt_ids.size() >= eng.cfg.max_ctx) {
             send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx (65536)\",\"type\":\"invalid_request_error\"}}");
             return;
-        }
-
-        // Prefix-match KV/GDN/BasinKV reuse (only valid when cached_tokens is a STRICT prefix of prompt_ids!)
-        size_t start_idx = 0;
-        if (!cached_tokens.empty() && prompt_ids.size() > cached_tokens.size() &&
-            std::equal(cached_tokens.begin(), cached_tokens.end(), prompt_ids.begin())) {
-            start_idx = cached_tokens.size();
-        } else {
-            eng.reset_state();
-            cached_tokens.clear();
-            pos = 0;
         }
 
         if (stream) {
@@ -567,12 +583,15 @@ class OpenAIServer {
         std::mt19937 rng(seed + (uint32_t)rid);
         auto t_pf0 = std::chrono::steady_clock::now();
         int32_t next_tok = 0;
+        bool pf_aborted = false;
         for (size_t i = start_idx; i < prompt_ids.size(); ++i) {
-            if (stop_flag.load(std::memory_order_relaxed)) break;
+            if (stop_flag.load(std::memory_order_relaxed)) { pf_aborted = true; break; }
             bool last = (i + 1 == prompt_ids.size());
             next_tok = eng.forward_token(prompt_ids[i], pos++, last, temp, top_p, top_k, &rng);
             cached_tokens.push_back(prompt_ids[i]);
         }
+        if (!pf_aborted) cached_prompt_text = prompt_text;
+        else cached_prompt_text.clear();
         auto t_pf1 = std::chrono::steady_clock::now();
         size_t pf_new = prompt_ids.size() - start_idx;
 
@@ -691,6 +710,7 @@ class OpenAIServer {
             int32_t cur_tok = next_tok;
             next_tok = eng.forward_token(cur_tok, pos++, true, temp, top_p, top_k, &rng);
             cached_tokens.push_back(cur_tok);
+            cached_prompt_text += tok_str;
         }
         auto t_dec1 = std::chrono::steady_clock::now();
 
@@ -897,6 +917,7 @@ class OpenAIServer {
             // Free current engine VRAM/RAM first before loading the new model
             eng_ptr.reset();
             cached_tokens.clear();
+            cached_prompt_text.clear();
             pos = 0;
 
             auto t0 = std::chrono::steady_clock::now();
@@ -937,6 +958,7 @@ class OpenAIServer {
         loading.store(true, std::memory_order_relaxed);
         eng_ptr.reset();
         cached_tokens.clear();
+        cached_prompt_text.clear();
         pos = 0;
         load_error.clear();
         loading.store(false, std::memory_order_relaxed);
@@ -1043,6 +1065,7 @@ class OpenAIServer {
                         eng_ptr->reset_state();
                     }
                     cached_tokens.clear();
+                    cached_prompt_text.clear();
                     pos = 0;
                     send_json(sock, 200, "OK", "{\"status\":\"reset\"}");
                 } else if (req.method == "POST" && req.path == "/api/models/scan") {
