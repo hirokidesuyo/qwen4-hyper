@@ -663,14 +663,14 @@ async function doUnloadModel() {
 R"Q4HTML(
 const WEB_TOOL_SYS = () => `Today is ${new Date().toISOString().slice(0, 10)}.
 You have access to the following web tools:
-1. web_search: Search the web for up-to-date information. Arguments: {"query": "search query", "max_results": 5}
+1. web_search: Search the web for up-to-date information. Arguments: {"query": "search query", "max_results": 4}
 2. web_fetch: Fetch and read the text content of a webpage URL. Arguments: {"url": "https://..."}
 
 When you need current facts, web pages, or verification, output ONLY a tool call in this exact JSON format and wait for the result:
 <tool_call>
 {"name": "web_search", "arguments": {"query": "..."}}
 </tool_call>
-Do not fabricate search results. After receiving <tool_response> (typically 1-2 tool calls), write a complete, helpful final answer in the user's language with markdown source links.`;
+Do not fabricate search results. Usually 1 web_search is enough; only call web_fetch if snippets lack essential details. After receiving <tool_response>, write a complete, concise final answer in the user's language with markdown source links.`;
 
 function parseToolCall(text) {
   const m = text.match(/<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|$)/i);
@@ -704,7 +704,7 @@ async function execWebTool(tc, signal) {
     const query = String(tc.args.query || tc.args.q || '').trim();
     const r = await fetch('/api/tools/web_search', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, max_results: Number(tc.args.max_results) || 5 }), signal
+      body: JSON.stringify({ query, max_results: Math.min(Number(tc.args.max_results) || 4, 5) }), signal
     });
     const d = await r.json();
     if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));
@@ -714,7 +714,7 @@ async function execWebTool(tc, signal) {
     const url = String(tc.args.url || '').trim();
     const r = await fetch('/api/tools/web_fetch', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, max_chars: 6000 }), signal
+      body: JSON.stringify({ url, max_chars: 2500 }), signal
     });
     const d = await r.json();
     if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));
@@ -745,14 +745,15 @@ async function sendCurrent() {
 
   aborter = new AbortController();
   setBusy(true);
-  $('liveStat').textContent = 'Generating...';
+  $('liveStat').textContent = 'Prefilling...';
   const t0 = performance.now();
-  let firstTokT = 0, tokCount = 0;
+  let tokCount = 0, decodeMs = 0;
 
   try {
-    const maxRounds = cfg.web ? 5 : 1;
+    const maxRounds = cfg.web ? 3 : 1;
     for (let round = 0; round < maxRounds; round++) {
       let turnContent = '';
+      if (round > 0) $('liveStat').textContent = 'Prefilling tool result...';
       const payload = {
         model: modelId,
         messages: apiMsgs,
@@ -776,7 +777,7 @@ async function sendCurrent() {
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
-      let turnTok = 0;
+      let turnTok = 0, roundFirstT = 0;
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -793,12 +794,12 @@ async function sendCurrent() {
             const ch = j.choices && j.choices[0];
             if (ch && ch.delta) {
               if (ch.delta.reasoning_content) {
-                if (!firstTokT) firstTokT = performance.now();
+                if (!roundFirstT) roundFirstT = performance.now();
                 asst.reasoning += ch.delta.reasoning_content;
                 turnTok++;
               }
               if (ch.delta.content) {
-                if (!firstTokT) firstTokT = performance.now();
+                if (!roundFirstT) roundFirstT = performance.now();
                 turnContent += ch.delta.content;
                 asst.content = turnContent.replace(/<tool_call>[\s\S]*$/g, '').trimEnd();
                 turnTok++;
@@ -808,9 +809,12 @@ async function sendCurrent() {
             if (j.usage && j.usage.completion_tokens) turnTok = j.usage.completion_tokens;
           } catch {}
         }
-        const dt = Math.max((performance.now() - (firstTokT || t0)) / 1000, 0.001);
-        $('liveStat').textContent = `${tokCount + turnTok} tok · ${((tokCount + turnTok) / dt).toFixed(1)} tok/s`;
+        if (roundFirstT) {
+          const curDecSec = Math.max((decodeMs + (performance.now() - roundFirstT)) / 1000, 0.001);
+          $('liveStat').textContent = `${tokCount + turnTok} tok · ${((tokCount + turnTok) / curDecSec).toFixed(1)} tok/s`;
+        }
       }
+      if (roundFirstT) decodeMs += (performance.now() - roundFirstT);
       tokCount += turnTok;
 
       const tc = cfg.web ? parseToolCall(turnContent) : null;
@@ -852,7 +856,7 @@ async function sendCurrent() {
   } finally {
     asst.streaming = false;
     const totalSec = (performance.now() - t0) / 1000;
-    const decSec = Math.max((performance.now() - (firstTokT || t0)) / 1000, 0.001);
+    const decSec = Math.max(decodeMs / 1000, 0.001);
     if (tokCount > 0) {
       asst.stats = `${tokCount} tokens · ${(tokCount / decSec).toFixed(1)} tok/s · ${totalSec.toFixed(1)}s`;
     }
