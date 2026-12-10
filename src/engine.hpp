@@ -145,6 +145,14 @@ public:
     CUfunction fn_gemv_iq4_xs = nullptr;
     CUfunction fn_gemv_bf16 = nullptr;
     CUfunction fn_gemv_f32 = nullptr;
+    CUfunction fn_gemm_quant = nullptr;
+    CUfunction fn_gemm_q8_0 = nullptr;
+    CUfunction fn_gemm_q4_k = nullptr;
+    CUfunction fn_gemm_q5_k = nullptr;
+    CUfunction fn_gemm_q6_k = nullptr;
+    CUfunction fn_gemm_iq4_xs = nullptr;
+    CUfunction fn_gemm_bf16 = nullptr;
+    CUfunction fn_gemm_f32 = nullptr;
     CUfunction fn_gr_norm_quant = nullptr;
     CUfunction fn_gr_write = nullptr;
     CUfunction fn_gr_split_silu_quant = nullptr;
@@ -153,6 +161,8 @@ public:
     CUfunction fn_ple_conv_res = nullptr;
     CUfunction fn_gdn_conv_l2_gates = nullptr;
     CUfunction fn_gdn_state_reg = nullptr;
+    CUfunction fn_gdn_conv_l2_gates_batch = nullptr;
+    CUfunction fn_gdn_state_reg_batch = nullptr;
     CUfunction fn_gdn_out_sigmoid_quant = nullptr;
     CUfunction fn_q_norm_rope_split = nullptr;
     CUfunction fn_k_norm_rope_store_kv = nullptr;
@@ -274,7 +284,16 @@ public:
     bool        prefill_bufs_ready = false;
     CUdeviceptr d_b_r = 0, d_b_ple = 0, d_b_fo = 0, d_b_sg = 0, d_b_inj = 0;
     CUdeviceptr d_b_xq = 0, d_b_fo_vram = 0, d_b_fo_cpu = 0;
+    CUdeviceptr d_b_gr_xn = 0, d_b_work12 = 0, d_b_gated = 0, d_b_small = 0;
+    CUdeviceptr d_b_xq_hc = 0, d_b_xn = 0, d_b_ao = 0;
+    // Aliased slices inside d_b_small (all 256B aligned)
+    CUdeviceptr d_b_k_raw = 0, d_b_v_raw = 0, d_b_gr_lo_inj = 0, d_b_gr_lo = 0;
+    CUdeviceptr d_b_beta_alpha = 0, d_b_alpha = 0, d_b_beta = 0;
+    CUdeviceptr d_b_inj_attn = 0, d_b_ids = 0, d_b_ws = 0, d_b_pos = 0;
     uint8_t*    h_b_route = nullptr;
+    float*      h_b_xn = nullptr;
+    int32_t*    h_b_ids = nullptr;
+    float*      h_b_ws = nullptr;
     float*      h_b_r = nullptr;
     float*      h_b_fo_cpu = nullptr;
     int32_t*    h_b_pos = nullptr;
@@ -293,7 +312,28 @@ public:
         d_b_xq      = dalloc((size_t)PREFILL_BATCH_MAX * XQ_ROW_BYTES);
         d_b_fo_vram = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
         d_b_fo_cpu  = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_gr_xn   = dalloc((size_t)PREFILL_BATCH_MAX * Q4_HC_DIM * sizeof(float));
+        d_b_work12  = dalloc((size_t)PREFILL_BATCH_MAX * 12288 * sizeof(float));
+        d_b_gated   = dalloc((size_t)PREFILL_BATCH_MAX * 4096 * sizeof(float));
+        d_b_xq_hc   = dalloc((size_t)PREFILL_BATCH_MAX * 256 * 36);
+        d_b_xn      = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_ao      = dalloc((size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float));
+        d_b_small   = dalloc(2 * 1024 * 1024);
+        d_b_k_raw      = d_b_small + 0;
+        d_b_v_raw      = d_b_small + 524288;
+        d_b_gr_lo_inj  = d_b_small + 1048576;
+        d_b_gr_lo      = d_b_small + 1314816;
+        d_b_beta_alpha = d_b_small + 1576960;
+        d_b_alpha      = d_b_small + 1642496;
+        d_b_beta       = d_b_small + 1675264;
+        d_b_inj_attn   = d_b_small + 1708032;
+        d_b_ids        = d_b_small + 1712128;
+        d_b_ws         = d_b_small + 1720320;
+        d_b_pos        = d_b_small + 1728512;
         cu.check(cu.cuMemHostAlloc((void**)&h_b_route,  (size_t)PREFILL_BATCH_MAX * ROUTE_PKG_BYTES, CU_MEMHOSTALLOC_PORTABLE), "h_b_route");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_xn,     (size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_xn");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_ids,    (size_t)PREFILL_BATCH_MAX * 8 * sizeof(int32_t), CU_MEMHOSTALLOC_PORTABLE), "h_b_ids");
+        cu.check(cu.cuMemHostAlloc((void**)&h_b_ws,     (size_t)PREFILL_BATCH_MAX * 8 * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_ws");
         cu.check(cu.cuMemHostAlloc((void**)&h_b_r,      (size_t)PREFILL_BATCH_MAX * Q4_HC_DIM * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_r");
         cu.check(cu.cuMemHostAlloc((void**)&h_b_fo_cpu, (size_t)PREFILL_BATCH_MAX * Q4_N_EMBD * sizeof(float), CU_MEMHOSTALLOC_PORTABLE), "h_b_fo_cpu");
         cu.check(cu.cuMemHostAlloc((void**)&h_b_pos,    (size_t)PREFILL_BATCH_MAX * 3 * sizeof(int32_t), CU_MEMHOSTALLOC_PORTABLE), "h_b_pos");
@@ -438,6 +478,44 @@ public:
         }
     }
 
+    void gemm(const DevTensor& w, CUdeviceptr x_f32, CUdeviceptr x_q8, CUdeviceptr y, int B) {
+        int nin = w.n_in, nout = w.n_out;
+        unsigned gx = (unsigned)((nout + 3) / 4);
+        unsigned gy = (unsigned)((B + 7) / 8);
+        if (w.type == GGML_BF16) {
+            void* args[] = { (void*)&w.ptr, &x_f32, &y, &nin, &nout, &B };
+            launch(fn_gemm_bf16, gx, gy, 128, args);
+        } else if (w.type == GGML_F32) {
+            void* args[] = { (void*)&w.ptr, &x_f32, &y, &nin, &nout, &B };
+            launch(fn_gemm_f32, gx, gy, 128, args);
+        } else if (w.type == GGML_Q8_0) {
+            size_t rb = w.row_bytes;
+            void* args[] = { (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_q8_0, gx, gy, 128, args);
+        } else if (w.type == GGML_Q4_K) {
+            size_t rb = w.row_bytes;
+            void* args[] = { (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_q4_k, gx, gy, 128, args);
+        } else if (w.type == GGML_Q5_K) {
+            size_t rb = w.row_bytes;
+            void* args[] = { (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_q5_k, gx, gy, 128, args);
+        } else if (w.type == GGML_Q6_K) {
+            size_t rb = w.row_bytes;
+            void* args[] = { (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_q6_k, gx, gy, 128, args);
+        } else if (w.type == GGML_IQ4_XS) {
+            size_t rb = w.row_bytes;
+            void* args[] = { (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_iq4_xs, gx, gy, 128, args);
+        } else {
+            int tp = (int)w.type;
+            size_t rb = w.row_bytes;
+            void* args[] = { &tp, (void*)&w.ptr, &rb, &x_q8, &y, &nin, &nout, &B };
+            launch(fn_gemm_quant, gx, (unsigned)B, 128, args);
+        }
+    }
+
     static bool file_exists(const std::string& path) {
         if (path.empty()) return false;
         DWORD attr = GetFileAttributesA(path.c_str());
@@ -515,6 +593,14 @@ public:
         gf(fn_gemv_iq4_xs, "gemv_iq4_xs_k");
         gf(fn_gemv_bf16, "gemv_bf16_k");
         gf(fn_gemv_f32, "gemv_f32_k");
+        gf(fn_gemm_quant, "gemm_quant_k");
+        gf(fn_gemm_q8_0, "gemm_q8_0_k");
+        gf(fn_gemm_q4_k, "gemm_q4_k_k");
+        gf(fn_gemm_q5_k, "gemm_q5_k_k");
+        gf(fn_gemm_q6_k, "gemm_q6_k_k");
+        gf(fn_gemm_iq4_xs, "gemm_iq4_xs_k");
+        gf(fn_gemm_bf16, "gemm_bf16_k");
+        gf(fn_gemm_f32, "gemm_f32_k");
         gf(fn_gr_norm_quant, "gr_norm_quant_k");
         gf(fn_gr_write, "gr_write_k");
         gf(fn_gr_split_silu_quant, "gr_split_silu_quant_k");
@@ -523,6 +609,8 @@ public:
         gf(fn_ple_conv_res, "ple_conv_res_k");
         gf(fn_gdn_conv_l2_gates, "gdn_conv_l2_gates_k");
         gf(fn_gdn_state_reg, "gdn_state_reg_k");
+        gf(fn_gdn_conv_l2_gates_batch, "gdn_conv_l2_gates_batch_k");
+        gf(fn_gdn_state_reg_batch, "gdn_state_reg_batch_k");
         gf(fn_gdn_out_sigmoid_quant, "gdn_out_sigmoid_quant_k");
         gf(fn_q_norm_rope_split, "q_norm_rope_split_k");
         gf(fn_k_norm_rope_store_kv, "k_norm_rope_store_kv_k");
@@ -1860,20 +1948,22 @@ public:
             }
             cu.cuMemcpyHtoDAsync_v2(d_b_r, h_b_r, (size_t)B * Q4_HC_DIM * sizeof(float), st);
 
-            // Prepare device pos table for Full Attention layers
+            // Prepare device pos table for Full Attention layers (single HtoD upload per chunk)
             for (int t = 0; t < B; ++t) {
                 int pt = p0 + t;
                 h_b_pos[t * 3 + 0] = pt;
                 h_b_pos[t * 3 + 1] = (pt < BASIN_W) ? pt : (BASIN_RECENT_START + ((pt - BASIN_RECENT_START) & 511));
                 h_b_pos[t * 3 + 2] = (pt < BASIN_W) ? (pt + 1) : BASIN_W;
             }
+            cu.cuMemcpyHtoDAsync_v2(d_b_pos, h_b_pos, (size_t)B * 3 * sizeof(int32_t), st);
 
             // 2. Layer-first forward pass across all 40 layers
             for (int il = 0; il < Q4_N_LAYERS; ++il) {
                 if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
                 LayerWeights& L = layers[il];
 
-                // Precompute PLE embeddings for all B tokens before blk.1
+                // ---- Stage 1: Fully Batched GPU GEMM + Register-Resident GDN + Overlapped Shared Expert ----
+                auto ts1_0 = clk::now();
                 if (il == Q4_PLE_LAYER) {
                     for (int t = 0; t < B; ++t) {
                         start_ple_reads(tokens[c0 + t], p0 + t);
@@ -1881,44 +1971,110 @@ public:
                         cu.cuMemcpyDtoDAsync_v2(d_b_ple + (size_t)t * Q4_N_EMBD * sizeof(float),
                                                 d_ple_emb, Q4_N_EMBD * sizeof(float), st);
                     }
-                }
-
-                // ---- Stage 1: GPU Attention/GDN + Router + Shared Expert for all B tokens (ZERO host syncs!) ----
-                auto ts1_0 = clk::now();
-                for (int t = 0; t < B; ++t) {
-                    CUdeviceptr pr   = d_b_r   + (size_t)t * Q4_HC_DIM * sizeof(float);
-                    CUdeviceptr pfo  = d_b_fo  + (size_t)t * Q4_N_EMBD * sizeof(float);
-                    CUdeviceptr psg  = d_b_sg  + (size_t)t * sizeof(float);
-                    CUdeviceptr pinj = d_b_inj + (size_t)t * Q4_HC * sizeof(float);
-                    CUdeviceptr pxq  = d_b_xq  + (size_t)t * XQ_ROW_BYTES;
-
-                    cu.cuMemcpyDtoDAsync_v2(d_r, pr, Q4_HC_DIM * sizeof(float), st);
-                    if (il == Q4_PLE_LAYER) {
-                        cu.cuMemcpyDtoDAsync_v2(d_ple_emb, d_b_ple + (size_t)t * Q4_N_EMBD * sizeof(float),
-                                                Q4_N_EMBD * sizeof(float), st);
-                    }
-                    if (il >= 2) {
-                        cu.cuMemcpyDtoDAsync_v2(d_fo, pfo, Q4_N_EMBD * sizeof(float), st);
-                        cu.cuMemcpyDtoDAsync_v2(d_inj_ffn, pinj, Q4_HC * sizeof(float), st);
-                    }
-                    if (!L.is_gdn) {
-                        cu.cuMemcpyHtoDAsync_v2(d_pos, h_b_pos + t * 3, 3 * sizeof(int32_t), st);
-                    }
-                    cu.check(cu.cuGraphLaunch(gdn_graph[il], st), "batch launch gdn_graph");
-                    cu.check(cu.cuGraphLaunch(shexp_graph[il], st), "batch launch shexp_graph");
-
-                    cu.cuMemcpyDtoDAsync_v2(pr,   d_r,       Q4_HC_DIM * sizeof(float), st);
-                    cu.cuMemcpyDtoDAsync_v2(pfo,  d_fo,      Q4_N_EMBD * sizeof(float), st);
-                    cu.cuMemcpyDtoDAsync_v2(psg,  d_sg,      sizeof(float), st);
-                    cu.cuMemcpyDtoDAsync_v2(pinj, d_inj_ffn, Q4_HC * sizeof(float), st);
-                    cu.cuMemcpyDtoDAsync_v2(pxq,  d_xq,      XQ_ROW_BYTES, st);
-                    cu.cuMemcpyDtoHAsync_v2(h_b_route + (size_t)t * ROUTE_PKG_BYTES, d_route_pkg, ROUTE_PKG_BYTES, st);
-
-                    if (!L.is_gdn && basin.n_cold > BASIN_COLD_SLOTS && ((p0 + t) & 127) == 0) {
-                        basin.refresh_layer(L.sub_idx, cu, st, d_q, d_k_cache[L.sub_idx], d_v_cache[L.sub_idx]);
+                    gemm(L.ple_key,   d_b_ple, 0, d_b_gr_xn, B);
+                    gemm(L.ple_value, d_b_ple, 0, d_b_ao,    B);
+                    for (int t = 0; t < B; ++t) {
+                        CUdeviceptr pk = d_b_gr_xn + (size_t)t * Q4_HC_DIM * sizeof(float);
+                        CUdeviceptr pv = d_b_ao    + (size_t)t * Q4_N_EMBD * sizeof(float);
+                        CUdeviceptr pr = d_b_r     + (size_t)t * Q4_HC_DIM * sizeof(float);
+                        void* a1[] = { &pk, &pv, &pr, (void*)&L.ple_norm_key.ptr, (void*)&L.ple_norm_query.ptr,
+                                       (void*)&L.ple_norm_conv.ptr, &d_ple_gated, &d_ple_conv_in, &eps };
+                        launch(fn_ple_gate_norm, 4, 1, 256, a1);
+                        void* a2[] = { &d_ple_conv_in, &d_ple_gated, (void*)&L.ple_conv1d.ptr, &d_ple_hist, &pr };
+                        launch(fn_ple_conv_res, 8192 / 256, 1, 256, a2);
                     }
                 }
-                cu.cuStreamSynchronize(st);
+
+                // Pre-Attention Hyper-Connections (100% batched across all B tokens)
+                {
+                    int write_prev = (il >= 2) ? 1 : 0;
+                    void* a[] = { &d_b_r, &d_b_fo, &d_b_inj, (void*)&L.hc_attn_norm.ptr, &d_b_gr_xn, &d_b_xq_hc, &write_prev, &one, &eps };
+                    launch(fn_gr_norm_quant, 4, (unsigned)B, 256, a);
+                    gemm(L.hc_attn_down_inject, d_b_gr_xn, d_b_xq_hc, d_b_gr_lo_inj, B);
+                    void* a2[] = { &d_b_gr_lo_inj, &d_b_gr_lo, &d_b_xq_hc, &d_b_inj_attn, &one, &one };
+                    launch(fn_gr_split_silu_quant, 1, (unsigned)B, 256, a2);
+                    gemm(L.hc_attn_up, d_b_gr_lo, d_b_xq_hc, d_b_work12, B);
+                    void* a3[] = { &d_b_gr_xn, &d_b_work12, &d_b_xn, &d_b_xq, &one };
+                    launch(fn_gr_gate_mean_quant, 1, (unsigned)B, 256, a3);
+                }
+
+                // GDN (30 layers) or Full Attention (10 layers)
+                if (L.is_gdn) {
+                    gemm(L.attn_qkv_gate,  d_b_xn, d_b_xq, d_b_work12,     B);
+                    gemm(L.ssm_beta_alpha, d_b_xn, d_b_xq, d_b_beta_alpha, B);
+                    CUdeviceptr past  = d_gdn_past[L.sub_idx];
+                    CUdeviceptr state = d_gdn_state[L.sub_idx];
+                    void* a1[] = { &d_b_work12, &d_b_beta_alpha, (void*)&L.ssm_conv1d.ptr, &past,
+                                   &d_b_gr_xn, &d_b_alpha, &d_b_beta, (void*)&L.ssm_dt.ptr, (void*)&L.ssm_a.ptr, &eps, &B };
+                    launch(fn_gdn_conv_l2_gates_batch, 65, 1, 128, a1);
+                    void* a2[] = { &d_b_gr_xn, &d_b_alpha, &d_b_beta, &state, &d_b_gated, &B };
+                    launch(fn_gdn_state_reg_batch, 1024, 1, 128, a2);
+                    void* a3[] = { &d_b_gated, &d_b_work12, (void*)&L.ssm_norm.ptr, &d_b_xq_hc, &eps };
+                    launch(fn_gdn_out_sigmoid_quant, 32, (unsigned)B, 128, a3);
+                    gemm(L.ssm_out, d_b_gated, d_b_xq_hc, d_b_ao, B);
+                } else {
+                    gemm(L.attn_q, d_b_xn, d_b_xq, d_b_gr_xn, B);
+                    gemm(L.attn_k, d_b_xn, d_b_xq, d_b_k_raw, B);
+                    gemm(L.attn_v, d_b_xn, d_b_xq, d_b_v_raw, B);
+                    CUdeviceptr kc = d_k_cache[L.sub_idx], vc = d_v_cache[L.sub_idx];
+                    for (int t = 0; t < B; ++t) {
+                        CUdeviceptr pqg  = d_b_gr_xn + (size_t)t * 8192 * sizeof(float);
+                        CUdeviceptr pk   = d_b_k_raw + (size_t)t * 512 * sizeof(float);
+                        CUdeviceptr pv   = d_b_v_raw + (size_t)t * 512 * sizeof(float);
+                        CUdeviceptr pat  = d_b_gated + (size_t)t * 4096 * sizeof(float);
+                        CUdeviceptr ppos = d_b_pos   + (size_t)t * 3 * sizeof(int32_t);
+                        void* aq[] = { &pqg, (void*)&L.attn_q_norm.ptr, &d_q, &ppos, &eps };
+                        launch(fn_q_norm_rope_split, Q4_N_HEADS, 1, 256, aq);
+                        void* ak[] = { &pk, &pv, (void*)&L.attn_k_norm.ptr, &kc, &vc, &ppos, &eps };
+                        launch(fn_k_norm_rope_store_kv, Q4_N_KV_HEADS, 1, 256, ak);
+                        void* aa[] = { &d_q, &kc, &vc, &pat, &ppos };
+                        launch(fn_gqa_decode_attn, Q4_N_HEADS, 1, 256, aa);
+                        if (basin.n_cold > BASIN_COLD_SLOTS && ((p0 + t) & 127) == 0) {
+                            basin.refresh_layer(L.sub_idx, cu, st, d_q, kc, vc);
+                        }
+                    }
+                    void* am[] = { &d_b_gated, &d_b_gr_xn, &d_b_xq_hc };
+                    launch(fn_mul_sigmoid_q8_1, Q4_N_HEADS, (unsigned)B, 256, am);
+                    gemm(L.attn_output, d_b_gated, d_b_xq_hc, d_b_ao, B);
+                }
+
+                // Post-Attention / Pre-FFN Hyper-Connections (100% batched across all B tokens)
+                {
+                    void* a[] = { &d_b_r, &d_b_ao, &d_b_inj_attn, (void*)&L.hc_ffn_norm.ptr, &d_b_gr_xn, &d_b_xq_hc, &one, &one, &eps };
+                    launch(fn_gr_norm_quant, 4, (unsigned)B, 256, a);
+                    gemm(L.hc_ffn_down_inject, d_b_gr_xn, d_b_xq_hc, d_b_gr_lo_inj, B);
+                    void* a2[] = { &d_b_gr_lo_inj, &d_b_gr_lo, &d_b_xq_hc, &d_b_inj, &one, &one };
+                    launch(fn_gr_split_silu_quant, 1, (unsigned)B, 256, a2);
+                    gemm(L.hc_ffn_up, d_b_gr_lo, d_b_xq_hc, d_b_work12, B);
+                    void* a3[] = { &d_b_gr_xn, &d_b_work12, &d_b_xn, &d_b_xq, &one };
+                    launch(fn_gr_gate_mean_quant, 1, (unsigned)B, 256, a3);
+                }
+
+                // Router (100% batched) + Async DtoH
+                gemm(L.ffn_gate_inp, d_b_xn, d_b_xq, d_b_work12, B);
+                {
+                    void* ar[] = { &d_b_work12, &d_b_ids, &d_b_ws };
+                    launch(fn_router_top8, 1, (unsigned)B, 256, ar);
+                }
+                cu.cuMemcpyDtoHAsync_v2(h_b_xn,  d_b_xn,  (size_t)B * Q4_N_EMBD * sizeof(float), st);
+                cu.cuMemcpyDtoHAsync_v2(h_b_ids, d_b_ids, (size_t)B * 8 * sizeof(int32_t), st);
+                cu.cuMemcpyDtoHAsync_v2(h_b_ws,  d_b_ws,  (size_t)B * 8 * sizeof(float), st);
+                cu.cuEventRecord(ev_route, st);
+
+                // Queue Shared Expert Batched GEMMs BEFORE waiting on ev_route -> runs overlapped with CPU Stage 2!
+                {
+                    CUdeviceptr d_b_sh_g = d_b_work12;
+                    CUdeviceptr d_b_sh_u = d_b_work12 + (size_t)PREFILL_BATCH_MAX * Q4_FFN_DIM * sizeof(float);
+                    gemm(L.ffn_gate_shexp, d_b_xn, d_b_xq, d_b_sh_g, B);
+                    gemm(L.ffn_up_shexp,   d_b_xn, d_b_xq, d_b_sh_u, B);
+                    int n512 = Q4_FFN_DIM;
+                    void* as[] = { &d_b_sh_g, &d_b_sh_u, &d_b_xq_hc, &n512 };
+                    launch(fn_swiglu_q8_1, 2, (unsigned)B, 256, as);
+                    gemm(L.ffn_down_shexp, 0, d_b_xq_hc, d_b_fo, B);
+                    gemm(L.ffn_gate_inp_shexp, d_b_xn, d_b_xq, d_b_sg, B);
+                }
+
+                cu.cuEventSynchronize(ev_route);
                 pf_s1_ms += to_ms(ts1_0, clk::now());
 
                 // ---- Stage 2: Partition VRAM vs CPU/NVMe experts & Group by Expert ID ----
@@ -1928,9 +2084,8 @@ public:
                 bool any_cpu = false;
 
                 for (int t = 0; t < B; ++t) {
-                    const uint8_t* pkg = h_b_route + (size_t)t * ROUTE_PKG_BYTES;
-                    const int32_t* ids = (const int32_t*)(pkg + Q4_N_EMBD * sizeof(float));
-                    const float*   ws  = (const float*)(pkg + Q4_N_EMBD * sizeof(float) + 8 * sizeof(int32_t));
+                    const int32_t* ids = h_b_ids + (size_t)t * 8;
+                    const float*   ws  = h_b_ws  + (size_t)t * 8;
 
                     VramExpDesc vd{};
                     vd.gate_type = (int)L.gate_type; vd.up_type = (int)L.up_type; vd.down_type = (int)L.down_type;
@@ -1985,7 +2140,7 @@ public:
                         std::memset(b_thr_fo.data() + (size_t)tid * PREFILL_BATCH_MAX * Q4_N_EMBD, 0, fo_stride * sizeof(float));
                         for (int t = tid; t < B; t += n_t) {
                             if (!tok_has_cpu[t]) continue;
-                            const float* xn_t = (const float*)(h_b_route + (size_t)t * ROUTE_PKG_BYTES);
+                            const float* xn_t = h_b_xn + (size_t)t * Q4_N_EMBD;
                             quantize_row_q8_K_avx2(xn_t, b_xq_buf.data() + (size_t)t * NB_IN, Q4_N_EMBD);
                         }
                     });
@@ -2260,6 +2415,9 @@ public:
         if (h_argmax) cu.cuMemFreeHost(h_argmax);
         if (h_pos) cu.cuMemFreeHost(h_pos);
         if (h_b_route) cu.cuMemFreeHost(h_b_route);
+        if (h_b_xn) cu.cuMemFreeHost(h_b_xn);
+        if (h_b_ids) cu.cuMemFreeHost(h_b_ids);
+        if (h_b_ws) cu.cuMemFreeHost(h_b_ws);
         if (h_b_r) cu.cuMemFreeHost(h_b_r);
         if (h_b_fo_cpu) cu.cuMemFreeHost(h_b_fo_cpu);
         if (h_b_pos) cu.cuMemFreeHost(h_b_pos);
