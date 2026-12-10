@@ -595,7 +595,7 @@ async function doLoadModel() {
       body: JSON.stringify(body)
     });
     const d = await r.json();
-    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));
     showMdlMsg('ok', `Loaded ${d.model} (VRAM ${d.vram_experts} / RAM ${d.ram_experts} experts)`);
     await pollHealth();
     setTimeout(closeModelModal, 600);

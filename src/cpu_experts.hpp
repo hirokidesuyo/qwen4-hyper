@@ -784,12 +784,13 @@ public:
                 pin_core(t);
                 uint64_t seen = 0;
                 int spin = 0;
-                while (!stop.load(std::memory_order_relaxed)) {
+                while (!stop.load(std::memory_order_acquire)) {
                     uint64_t g = gen.load(std::memory_order_acquire);
                     if (g != seen) {
                         seen = g;
+                        if (stop.load(std::memory_order_acquire)) break;
                         spin = 0;
-                        task_ptr(task_ctx, t, n_threads);
+                        if (task_ptr) task_ptr(task_ctx, t, n_threads);
                         remaining.fetch_sub(1, std::memory_order_release);
                     } else {
                         if (++spin < 200000) _mm_pause();
@@ -828,8 +829,7 @@ public:
     }
 
     ~SpinPool() {
-        stop.store(true);
-        gen.fetch_add(1);
+        stop.store(true, std::memory_order_release);
         for (auto& w : workers) if (w.joinable()) w.join();
     }
 };

@@ -875,8 +875,10 @@ class OpenAIServer {
         ncfg.shard2_path  = body.get("shard2_path")  ? body.get("shard2_path")->str("")  : "";
         ncfg.pack_path    = body.get("pack_path")    ? body.get("pack_path")->str("")    : "";
         ncfg.profile_path = body.get("profile_path") ? body.get("profile_path")->str("") : "";
-        if (const JsonVal* v = body.get("vram_reserve")) ncfg.vram_reserve_mib = (int)v->num(ncfg.vram_reserve_mib);
-        if (const JsonVal* v = body.get("ram_experts"))  ncfg.ram_experts_mib  = (int)v->num(0);
+        if (const JsonVal* v = body.get("vram_reserve"))    ncfg.vram_reserve_mib = (int)v->num(ncfg.vram_reserve_mib);
+        if (const JsonVal* v = body.get("vram_reserve_mb")) ncfg.vram_reserve_mib = (int)v->num(ncfg.vram_reserve_mib);
+        if (const JsonVal* v = body.get("ram_experts"))     ncfg.ram_experts_mib  = (int)v->num(0);
+        if (const JsonVal* v = body.get("ram_experts_mb"))  ncfg.ram_experts_mib  = (int)v->num(0);
         if (const JsonVal* v = body.get("threads"))      ncfg.cpu_threads      = (int)v->num(0);
         if (const JsonVal* v = body.get("max_ctx"))      ncfg.max_ctx          = std::max(512, (int)v->num(ncfg.max_ctx));
         std::string new_model_id = body.get("model_id") ? body.get("model_id")->str("") : "";
@@ -926,10 +928,12 @@ class OpenAIServer {
 
     void handle_model_unload(SOCKET sock) {
         std::lock_guard<std::mutex> lock(eng_mtx);
+        loading.store(true, std::memory_order_relaxed);
         eng_ptr.reset();
         cached_tokens.clear();
         pos = 0;
         load_error.clear();
+        loading.store(false, std::memory_order_relaxed);
         std::fprintf(stderr, "[Server] Model unloaded (VRAM/RAM freed).\n");
         std::fflush(stderr);
         send_json(sock, 200, "OK", "{\"status\":\"unloaded\"}");
