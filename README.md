@@ -14,7 +14,7 @@ Designed to run a 35B MoE model at **33–38+ tok/s** even on a **6 GB VRAM lapt
   - **Tier 2 (NVMe)**: Direct asynchronous `OVERLAPPED` Windows `ReadFile` DMA into a Clock-protected RAM LRU ring, overlapped with RAM-resident expert computation. Optional `--pack` builds a contiguous 4 KiB-aligned cache file without modifying original GGUFs.
 - **Full CUDA Graph Execution**: Captures all 40 Transformer layers (30 Gated DeltaNet + 10 Full Attention), all 40 Shared Experts, and greedy LM Head into CUDA Graphs.
 - **BasinKV 64K Context in Fixed 40 MiB VRAM**: Bounded-VRAM hot KV window (`W=2048`) with semantic Top-K cold KV block archival and refresh in pinned host RAM, supporting up to 65,536 tokens without OOM.
-- **OpenAI-Compatible HTTP/SSE Server**: Built-in `--serve` mode supporting `/v1/models` and `/v1/chat/completions` (streaming & non-streaming).
+- **Built-in Web UI & OpenAI-Compatible HTTP/SSE Server**: Run `--serve` and open `http://127.0.0.1:8080/` in any browser for a zero-dependency chat UI (streaming SSE, collapsible `<think>` reasoning, Markdown + code copy, multi-session history, live VRAM/RAM/NVMe & BasinKV telemetry, and generation settings), alongside `/v1/models` and `/v1/chat/completions`.
 
 ## Benchmarks
 
@@ -135,6 +135,7 @@ src/
 ├── quant_tables.hpp   # GGML IQ1/IQ2/IQ3/IQ4 lookup tables
 ├── tokenizer.hpp      # Byte-level BPE tokenizer & Qwen chat template
 └── http_server.hpp    # Lightweight Winsock2 OpenAI-compatible HTTP/SSE server
+└── webui.hpp          # Embedded zero-dependency Web UI served at GET /
 ```
 
 ## License

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "webui.hpp"
 
 namespace q4http {
 
@@ -741,13 +742,29 @@ class OpenAIServer {
         }
     }
 
+    static void send_html_webui(SOCKET sock) {
+        size_t total = 0;
+        for (const char* chunk : WEBUI_CHUNKS) total += std::strlen(chunk);
+        std::string hdr = "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Content-Length: " + std::to_string(total) + "\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(sock, hdr);
+        for (const char* chunk : WEBUI_CHUNKS) {
+            send_all(sock, chunk, std::strlen(chunk));
+        }
+    }
+
     void handle_client(SOCKET sock) {
         try {
             HttpRequest req;
             if (recv_http_request(sock, req)) {
                 if (req.method == "OPTIONS") {
                     send_cors_preflight(sock);
-                } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+                } else if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+                    send_html_webui(sock);
+                } else if (req.method == "GET" && req.path == "/health") {
                     std::string j = "{\"status\":\"ok\",\"model\":\"" + json_escape(scfg.model_id)
                         + "\",\"max_ctx\":" + std::to_string(eng.cfg.max_ctx)
                         + ",\"basin_w\":" + std::to_string(std::min(eng.cfg.max_ctx, BASIN_W))
@@ -755,6 +772,13 @@ class OpenAIServer {
                         + ",\"ram_experts\":" + std::to_string(eng.n_ram_experts)
                         + ",\"ctx_pos\":" + std::to_string(pos) + "}";
                     send_json(sock, 200, "OK", j);
+                } else if (req.method == "POST" && req.path == "/reset") {
+                    std::lock_guard<std::mutex> lock(eng_mtx);
+                    eng.cu.check(eng.cu.cuCtxSetCurrent(eng.ctx), "cuCtxSetCurrent");
+                    eng.reset_state();
+                    cached_tokens.clear();
+                    pos = 0;
+                    send_json(sock, 200, "OK", "{\"status\":\"reset\"}");
                 } else if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
                     int64_t now = (int64_t)std::time(nullptr);
                     std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(scfg.model_id)
@@ -819,9 +843,11 @@ public:
             return 1;
         }
 
-        std::fprintf(stderr, "[Server] OpenAI-compatible API listening on http://%s:%d/v1 (model=%s, max_ctx=%d, BasinKV W=%d)\n"
-                             "[Server] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
+        std::fprintf(stderr, "[Server] Web UI  : http://%s:%d/\n"
+                             "[Server] API Base: http://%s:%d/v1 (model=%s, max_ctx=%d, BasinKV W=%d)\n"
+                             "[Server] Endpoints: GET /, GET /health, POST /reset, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
                              "[Server] Press Ctrl+C to stop.\n",
+                     scfg.host.c_str(), scfg.port,
                      scfg.host.c_str(), scfg.port, scfg.model_id.c_str(), eng.cfg.max_ctx, std::min(eng.cfg.max_ctx, BASIN_W));
         std::fflush(stderr);
 
