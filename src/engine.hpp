@@ -352,6 +352,20 @@ public:
     // Runtime stats
     uint64_t stat_vram_hits = 0, stat_ram_hits = 0, stat_nvme_hits = 0;
     int n_vram_experts = 0, n_ram_experts = 0;
+    bool record_expert_hits = false;
+    uint64_t expert_hit_counts[Q4_N_LAYERS][Q4_N_EXP]{};
+
+    bool dump_expert_profile(const std::string& path) const {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return false;
+        for (int il = 0; il < Q4_N_LAYERS; ++il) {
+            for (int e = 0; e < Q4_N_EXP; ++e) {
+                std::fprintf(fp, "%d %d %llu\n", il, e, (unsigned long long)expert_hit_counts[il][e]);
+            }
+        }
+        std::fclose(fp);
+        return true;
+    }
     // Microsecond stage profiling (decode tokens only)
     double prof_embed_ple_ms = 0.0;
     double prof_gpu_wait_ms  = 0.0;
@@ -1635,6 +1649,7 @@ public:
             for (int k = 0; k < Q4_TOP_K; ++k) {
                 int eid = h_top8_ids[k];
                 float w = h_top8_w[k];
+                if (record_expert_hits) expert_hit_counts[il][eid]++;
                 ExpertLoc& ex = L.experts[eid];
                 if (ex.tier == 0) {
                     int vc = vd.count++;
@@ -2099,6 +2114,7 @@ public:
                     for (int k = 0; k < Q4_TOP_K; ++k) {
                         int eid = ids[k];
                         float w = ws[k];
+                        if (record_expert_hits) expert_hit_counts[il][eid]++;
                         ExpertLoc& ex = L.experts[eid];
                         if (ex.tier == 0) {
                             int vc = vd.count++;

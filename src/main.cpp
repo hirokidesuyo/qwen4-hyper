@@ -118,11 +118,11 @@ static void run_turn(
     auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     size_t pf_done = 0;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (g_cancel.load(std::memory_order_relaxed)) break;
-        bool last = (i + 1 == prompt_ids.size());
-        next_tok = eng.forward_token(prompt_ids[i], pos++, last, temp, top_p, top_k, &rng);
-        pf_done++;
+    if (!prompt_ids.empty()) {
+        next_tok = eng.forward_prefill_batch(
+            prompt_ids.data(), (int)prompt_ids.size(), pos, true, temp, top_p, top_k, &rng, &g_cancel);
+        pos += (int)prompt_ids.size();
+        pf_done = prompt_ids.size();
     }
     auto t1 = std::chrono::steady_clock::now();
 
@@ -217,6 +217,7 @@ int main(int argc, char** argv) {
     q4http::ServerConfig scfg;
     std::string prompt;
     std::string system_prompt;
+    std::string dump_profile_path;
     bool raw_prompt = false;
     bool enable_thinking = false;
     bool bench_mode = false;
@@ -289,6 +290,8 @@ int main(int argc, char** argv) {
             cfg.pack_path = argv[++i];
         } else if (a == "--profile" && need()) {
             cfg.profile_path = argv[++i];
+        } else if (a == "--dump-profile" && need()) {
+            dump_profile_path = argv[++i];
         } else if (a == "-h" || a == "--help") {
             print_usage();
             return 0;
@@ -337,6 +340,7 @@ int main(int argc, char** argv) {
         }
 
         Qwen4HyperEngine& eng = *eng_ptr;
+        if (!dump_profile_path.empty()) eng.record_expert_hits = true;
         if (bench_mode) {
             std::string bp = eng.tok.apply_chat_template(
                 "日本語で日本の四季それぞれの特徴と文化的背景を詳しく解説してください。", false);
@@ -401,6 +405,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[Run] Prompt tokens: %zu | max_tokens: %s | temp: %.2f | max_ctx: %d\n",
                          ids.size(), (max_tokens > 0 ? std::to_string(max_tokens).c_str() : "unlimited"), temp, cfg.max_ctx);
             run_turn(eng, ids, pos, max_tokens, temp, top_p, top_k, rng, true, false, true);
+        }
+        if (!dump_profile_path.empty()) {
+            if (eng.dump_expert_profile(dump_profile_path)) {
+                std::fprintf(stderr, "[Profile] Wrote expert hit profile to %s\n", dump_profile_path.c_str());
+            } else {
+                std::fprintf(stderr, "[Profile] Failed to write %s\n", dump_profile_path.c_str());
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());
