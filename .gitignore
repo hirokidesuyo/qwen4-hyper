@@ -9,10 +9,11 @@
 *.ptx
 *.fatbin
 
-# Model weights, expert packs, and profiles
+# Model weights, expert packs, profiles, and local presets
 *.gguf
 *.pack
 *.pack.tmp
+presets.json
 
 # Logs and temporary benchmark outputs
 *.log

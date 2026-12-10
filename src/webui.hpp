@@ -34,6 +34,17 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
 .adv-box summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
 .adv-box[open] summary { margin-bottom: 10px; color: var(--text); }
 .adv-body { display: flex; flex-direction: column; gap: 10px; }
+.preset-list { display: flex; flex-direction: column; gap: 8px; max-height: 46vh; overflow-y: auto; }
+.preset-card { text-align: left; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); display: flex; flex-direction: column; gap: 5px; transition: border-color .15s, background .15s; }
+.preset-card:hover { border-color: var(--accent); background: var(--bg3); }
+.preset-card.sel { border-color: var(--accent); background: var(--user-bg); box-shadow: 0 0 0 1px var(--accent) inset; }
+.preset-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preset-name { font-weight: 600; font-size: 13.5px; color: var(--text); }
+.preset-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.preset-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+.ptag { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg2); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.ptag.ok { border-color: rgba(34,197,94,.4); color: #86efac; background: rgba(34,197,94,.12); }
+.ptag.active { border-color: rgba(59,130,246,.6); color: #93c5fd; background: rgba(59,130,246,.2); font-weight: 600; }
 
 /* Sidebar */
 .sidebar { width: 260px; background: var(--bg2); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; transition: margin-left .2s; }
@@ -175,7 +186,8 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
   .pills { gap: 4px; flex-wrap: nowrap; }
   .pills .hide-sm { display: none; }
   .pill { font-size: 10.5px; padding: 2px 7px; white-space: nowrap; }
-  .chat { padding: 14px 10px; gap: 12px; }
+)Q4HTML",
+R"Q4HTML(  .chat { padding: 14px 10px; gap: 12px; }
   .chat-inner { gap: 12px; }
   .empty { padding: 24px 8px; }
   .empty h1 { font-size: 20px; }
@@ -275,26 +287,30 @@ R"Q4HTML(<body>
   <div class="modal">
     <div class="modal-hdr">
       <h2>Model Manager</h2>
-      <button class="icon-btn" id="btnXModal" title="Close">&times;</button>
-    </div>
-    <div class="field">
-      <label>Model (.gguf)</label>
       <div class="row">
-        <select id="selModel"><option value="">Scanning models...</option></select>
-        <button class="btn-sec" id="btnScanTop" title="Rescan models">&#8635;</button>
+        <button class="btn-sec" id="btnScanTop" title="Rescan presets &amp; models">&#8635;</button>
+        <button class="icon-btn" id="btnXModal" title="Close">&times;</button>
       </div>
     </div>
     <div class="field">
-      <label>Pack Cache (.pack)</label>
-      <select id="selPack"><option value="">None (no pack cache)</option></select>
-    </div>
-    <div class="field">
-      <label>Expert Profile (.txt)</label>
-      <select id="selProf"><option value="">None</option></select>
+      <label>Optimized Presets (Model + Pack + Profile)</label>
+      <div class="preset-list" id="presetList"><div class="preset-desc">Loading presets...</div></div>
     </div>
     <details class="adv-box">
-      <summary>Folder &amp; Manual Paths</summary>
+      <summary>Custom / Advanced Settings (GGUF &middot; Pack &middot; Profile &middot; Memory)</summary>
       <div class="adv-body">
+        <div class="field">
+          <label>Model (.gguf)</label>
+          <select id="selModel"><option value="">Scanning models...</option></select>
+        </div>
+        <div class="field">
+          <label>Pack Cache (.pack)</label>
+          <select id="selPack"><option value="">None (no pack cache)</option></select>
+        </div>
+        <div class="field">
+          <label>Expert Profile (.txt)</label>
+          <select id="selProf"><option value="">None</option></select>
+        </div>
         <div class="field">
           <label>Scan Folder</label>
           <div class="row">
@@ -314,14 +330,14 @@ R"Q4HTML(<body>
           <label>Expert Profile Path (.txt)</label>
           <div class="row"><input type="text" id="inProfPath" placeholder="Optional: expert-profile.txt"></div>
         </div>
+        <div class="grid4">
+          <div class="field"><label>VRAM Reserve (MiB)</label><input type="number" id="inVramRes" value="500" min="0" max="16384"></div>
+          <div class="field"><label>RAM Budget (0=auto)</label><input type="number" id="inRamExp" value="0" min="0" max="262144"></div>
+          <div class="field"><label>Threads (0=auto)</label><input type="number" id="inThreads" value="0" min="0" max="64"></div>
+          <div class="field"><label>Max Ctx</label><input type="number" id="inMaxCtx" value="65536" min="512" max="131072"></div>
+        </div>
       </div>
     </details>
-    <div class="grid4">
-      <div class="field"><label>VRAM Reserve (MiB)</label><input type="number" id="inVramRes" value="500" min="0" max="16384"></div>
-      <div class="field"><label>RAM Budget (0=auto)</label><input type="number" id="inRamExp" value="0" min="0" max="262144"></div>
-      <div class="field"><label>Threads (0=auto)</label><input type="number" id="inThreads" value="0" min="0" max="64"></div>
-      <div class="field"><label>Max Ctx</label><input type="number" id="inMaxCtx" value="65536" min="512" max="131072"></div>
-    </div>
     <div class="mdl-msg" id="mdlMsg"></div>
     <div class="row" style="justify-content:space-between;margin-top:4px">
       <button class="btn-danger" id="btnUnload">Unload Model</button>
@@ -677,9 +693,44 @@ function fillSelect(sel, items, curVal, emptyLabel, labelFn) {
   }
 }
 
+function normPath(p) {
+  return (p || '').replace(/\\/g, '/').toLowerCase();
+}
+
+function setSelectVal(sel, val) {
+  if (!sel) return;
+  const v = val || '';
+  for (const o of sel.options) {
+    if (o.value === v) { sel.value = v; return; }
+  }
+  if (v) {
+    const oc = document.createElement('option');
+    oc.value = v;
+    oc.textContent = (v.split(/[\\/]/).pop() || v) + ' (preset)';
+    sel.appendChild(oc);
+  }
+  sel.value = v;
+}
+
+function applyPreset(p, btnEl) {
+  $('inModelPath').value = p.model || '';
+  $('inPackPath').value = p.pack || '';
+  $('inProfPath').value = p.profile || '';
+  $('inVramRes').value = (p.vram_reserve_mb !== undefined && p.vram_reserve_mb !== null) ? p.vram_reserve_mb : 500;
+  $('inRamExp').value = (p.ram_experts_mb !== undefined && p.ram_experts_mb !== null) ? p.ram_experts_mb : 0;
+  $('inThreads').value = (p.threads !== undefined && p.threads !== null) ? p.threads : 0;
+  $('inMaxCtx').value = p.max_ctx || 65536;
+  setSelectVal($('selModel'), p.model || '');
+  setSelectVal($('selPack'), p.pack || '');
+  setSelectVal($('selProf'), p.profile || '');
+  for (const el of $('presetList').querySelectorAll('.preset-card')) el.classList.remove('sel');
+  if (btnEl) btnEl.classList.add('sel');
+}
+
 async function doScan() {
   const dir = $('inScanDir').value.trim();
   $('selModel').innerHTML = '<option value="">Scanning...</option>';
+  $('presetList').innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px 2px">Loading presets...</div>';
   try {
     const r = await fetch('/api/models/scan', {
       method: 'POST',
@@ -689,24 +740,62 @@ async function doScan() {
     const d = await r.json();
     if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
     if (d.dir && !$('inScanDir').value.trim()) $('inScanDir').value = d.dir;
+    const presets = d.presets || [];
     const models = d.models || [];
     const packs = d.packs || [];
     const profiles = d.profiles || [];
+
     fillSelect($('selModel'), models, $('inModelPath').value.trim(),
       models.length ? '-- Select a GGUF model --' : 'No .gguf models found',
       m => `${m.name} (${Number(m.size_gb || 0).toFixed(2)} GB)`);
-    if (!$('inModelPath').value.trim() && models.length) {
-      $('selModel').value = models[0].path;
-      $('inModelPath').value = models[0].path;
-    }
     fillSelect($('selPack'), packs, $('inPackPath').value.trim(),
       'None (no pack cache)',
       p => `${p.name} (${Number(p.size_gb || 0).toFixed(2)} GB)`);
     fillSelect($('selProf'), profiles, $('inProfPath').value.trim(),
       'None',
       p => p.name);
+
+    const plist = $('presetList');
+    plist.innerHTML = '';
+    if (!presets.length) {
+      plist.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px 2px">No presets found. Expand Custom / Advanced Settings below to select manually.</div>';
+      if (!$('inModelPath').value.trim() && models.length) {
+        $('selModel').value = models[0].path;
+        $('inModelPath').value = models[0].path;
+      }
+    } else {
+      const curModel = normPath($('inModelPath').value.trim());
+      const activeModel = (modelLoaded && lastHealth) ? normPath(lastHealth.model_path) : '';
+      let matchedBtn = null;
+      let firstOkPreset = null;
+      let firstOkBtn = null;
+      for (const p of presets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'preset-card';
+        const isActive = !!(activeModel && activeModel === normPath(p.model));
+        const isCur = !!(curModel && curModel === normPath(p.model));
+        if (isCur || (!curModel && isActive)) { btn.classList.add('sel'); matchedBtn = btn; }
+        const tags = [];
+        if (isActive) tags.push('<span class="ptag active">Active</span>');
+        if (!p.model_ok) tags.push('<span class="ptag" style="color:var(--err);border-color:rgba(248,113,113,.4)">Missing</span>');
+        if (p.pack) tags.push(`<span class="ptag ${p.pack_ok ? 'ok' : ''}">Pack ${p.pack_ok ? '&#10003;' : '&#10007;'}</span>`);
+        if (p.profile) tags.push(`<span class="ptag ${p.profile_ok ? 'ok' : ''}">Profile ${p.profile_ok ? '&#10003;' : '&#10007;'}</span>`);
+        tags.push(`<span class="ptag">${Math.round((p.max_ctx || 65536) / 1024)}K</span>`);
+        btn.innerHTML = `<div class="preset-top"><span class="preset-name">${escHtml(p.name || p.id || 'Preset')}</span><div class="preset-tags">${tags.join('')}</div></div>`
+          + (p.description ? `<div class="preset-desc">${escHtml(p.description)}</div>` : '');
+        btn.onclick = () => applyPreset(p, btn);
+        btn.ondblclick = () => { applyPreset(p, btn); doLoadModel(); };
+        plist.appendChild(btn);
+        if (!firstOkPreset && p.model_ok) { firstOkPreset = p; firstOkBtn = btn; }
+      }
+      if (!matchedBtn && !$('inModelPath').value.trim() && firstOkPreset) {
+        applyPreset(firstOkPreset, firstOkBtn);
+      }
+    }
   } catch (e) {
     $('selModel').innerHTML = `<option value="">Scan error: ${escHtml(e.message)}</option>`;
+    $('presetList').innerHTML = `<div style="font-size:12px;color:var(--err);padding:6px 2px">Scan error: ${escHtml(e.message)}</div>`;
   }
 }
 

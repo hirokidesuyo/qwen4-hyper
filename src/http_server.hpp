@@ -895,7 +895,105 @@ class OpenAIServer {
             }
         }
 
-        std::string j = "{\"dir\":\"" + json_escape(scan_dir) + "\",\"models\":[";
+        struct PresetItem {
+            std::string id, name, description, model, pack, profile;
+            int vram_reserve_mb = 500, ram_experts_mb = 0, threads = 0, max_ctx = 65536;
+        };
+        std::vector<PresetItem> presets;
+
+        // 1. Load user-curated presets.json next to executable if present
+        {
+            std::error_code ec;
+            fs::path pfile = fs::path(exe_dir) / "presets.json";
+            if (fs::exists(pfile, ec) && fs::is_regular_file(pfile, ec)) {
+                std::ifstream ifs(pfile, std::ios::binary);
+                std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                JsonVal pj;
+                if (parse_json(raw, pj)) {
+                    const JsonVal* arr = (pj.type == JsonVal::JARR) ? &pj : pj.get("presets");
+                    if (arr && arr->type == JsonVal::JARR) {
+                        for (const auto& item : arr->arr) {
+                            if (item.type != JsonVal::JOBJ) continue;
+                            PresetItem pr;
+                            pr.id = item.get("id") ? item.get("id")->str("") : "";
+                            pr.name = item.get("name") ? item.get("name")->str("") : "";
+                            pr.description = item.get("description") ? item.get("description")->str("") : "";
+                            pr.model = item.get("model") ? item.get("model")->str("") : "";
+                            pr.pack = item.get("pack") ? item.get("pack")->str("") : "";
+                            pr.profile = item.get("profile") ? item.get("profile")->str("") : "";
+                            if (const JsonVal* v = item.get("vram_reserve_mb")) pr.vram_reserve_mb = (int)v->num(500);
+                            if (const JsonVal* v = item.get("ram_experts_mb"))  pr.ram_experts_mb  = (int)v->num(0);
+                            if (const JsonVal* v = item.get("threads"))         pr.threads         = (int)v->num(0);
+                            if (const JsonVal* v = item.get("max_ctx"))         pr.max_ctx         = (int)v->num(65536);
+                            if (!pr.model.empty()) {
+                                if (pr.name.empty()) pr.name = derive_model_id(pr.model);
+                                if (pr.id.empty()) pr.id = pr.name;
+                                presets.push_back(std::move(pr));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: auto-generate presets for scanned Qwen4 models when presets.json has none
+        if (presets.empty()) {
+            auto low_str = [](std::string s) {
+                for (char& c : s) c = (char)std::tolower((unsigned char)c);
+                return s;
+            };
+            for (const auto& m : models) {
+                std::string ml = low_str(m.name);
+                if (ml.find("qwen4") == std::string::npos) continue;
+                PresetItem pr;
+                pr.id = derive_model_id(m.path);
+                pr.name = pr.id;
+                pr.model = m.path;
+                for (const auto& pk : packs) {
+                    std::string pkl = low_str(pk.name);
+                    if ((ml.find("iq2_xs") != std::string::npos && ml.find("lpf") == std::string::npos && pkl.find("iq2_xs") != std::string::npos) ||
+                        (ml.find("iq3_xxs") != std::string::npos && pkl == "experts.pack")) {
+                        pr.pack = pk.path;
+                        break;
+                    }
+                }
+                for (const auto& pf : profiles) {
+                    std::string pfl = low_str(pf.name);
+                    if ((ml.find("iq3_xxs") != std::string::npos && pfl.find("iq3_xxs") != std::string::npos) ||
+                        (ml.find("lpf") != std::string::npos && pfl.find("lpf") != std::string::npos) ||
+                        (ml.find("-jp-") != std::string::npos && pfl.find("-jp") != std::string::npos) ||
+                        (ml.find("iq2_xs") != std::string::npos && ml.find("lpf") == std::string::npos && pfl == "expert-profile.txt")) {
+                        pr.profile = pf.path;
+                        break;
+                    }
+                }
+                presets.push_back(std::move(pr));
+            }
+        }
+
+        std::string j = "{\"dir\":\"" + json_escape(scan_dir) + "\",\"presets\":[";
+        for (size_t i = 0; i < presets.size(); ++i) {
+            const auto& pr = presets[i];
+            std::error_code ec;
+            bool m_ok = !pr.model.empty() && fs::exists(fs::path(pr.model), ec);
+            bool pk_ok = !pr.pack.empty() && fs::exists(fs::path(pr.pack), ec);
+            bool pf_ok = !pr.profile.empty() && fs::exists(fs::path(pr.profile), ec);
+            if (i) j += ",";
+            j += "{\"id\":\"" + json_escape(pr.id)
+               + "\",\"name\":\"" + json_escape(pr.name)
+               + "\",\"description\":\"" + json_escape(pr.description)
+               + "\",\"model\":\"" + json_escape(pr.model)
+               + "\",\"pack\":\"" + json_escape(pr.pack)
+               + "\",\"profile\":\"" + json_escape(pr.profile)
+               + "\",\"vram_reserve_mb\":" + std::to_string(pr.vram_reserve_mb)
+               + ",\"ram_experts_mb\":" + std::to_string(pr.ram_experts_mb)
+               + ",\"threads\":" + std::to_string(pr.threads)
+               + ",\"max_ctx\":" + std::to_string(pr.max_ctx)
+               + ",\"model_ok\":" + std::string(m_ok ? "true" : "false")
+               + ",\"pack_ok\":" + std::string(pk_ok ? "true" : "false")
+               + ",\"profile_ok\":" + std::string(pf_ok ? "true" : "false") + "}";
+        }
+        j += "],\"models\":[";
         for (size_t i = 0; i < models.size(); ++i) {
             char szbuf[32]; std::snprintf(szbuf, sizeof(szbuf), "%.2f", models[i].size_gb);
             if (i) j += ",";
