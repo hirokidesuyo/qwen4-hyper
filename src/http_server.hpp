@@ -30,6 +30,7 @@
 
 #include "engine.hpp"
 #include "webui.hpp"
+#include "web_tools.hpp"
 
 namespace q4http {
 
@@ -940,6 +941,65 @@ class OpenAIServer {
         send_json(sock, 200, "OK", "{\"status\":\"unloaded\"}");
     }
 
+    void handle_web_search(SOCKET sock, const HttpRequest& req) {
+        JsonVal body;
+        if (!parse_json(req.body, body) || body.type != JsonVal::JOBJ) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+            return;
+        }
+        std::string query = body.get("query") ? body.get("query")->str("") : "";
+        int max_res = body.get("max_results") ? (int)body.get("max_results")->num(5) : 5;
+        if (query.empty()) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing 'query'\"}}");
+            return;
+        }
+        auto sr = q4web::web_search(query, max_res);
+        std::fprintf(stderr, "[Tool] web_search(\"%s\") -> %s (%zu results, provider=%s)\n",
+                     query.c_str(), sr.ok ? "ok" : sr.error.c_str(), sr.results.size(), sr.provider.c_str());
+        std::fflush(stderr);
+        if (!sr.ok) {
+            send_json(sock, 502, "Bad Gateway", "{\"error\":{\"message\":\"" + json_escape(sr.error) + "\"}}");
+            return;
+        }
+        std::string text;
+        std::string j = "{\"provider\":\"" + json_escape(sr.provider) + "\",\"results\":[";
+        for (size_t i = 0; i < sr.results.size(); ++i) {
+            const auto& r = sr.results[i];
+            if (i) j += ",";
+            j += "{\"title\":\"" + json_escape(r.title) + "\",\"url\":\"" + json_escape(r.url)
+               + "\",\"snippet\":\"" + json_escape(r.snippet) + "\"}";
+            text += "[" + std::to_string(i + 1) + "] " + r.title + "\nURL: " + r.url + "\n" + r.snippet + "\n\n";
+        }
+        j += "],\"text\":\"" + json_escape(text) + "\"}";
+        send_json(sock, 200, "OK", j);
+    }
+
+    void handle_web_fetch(SOCKET sock, const HttpRequest& req) {
+        JsonVal body;
+        if (!parse_json(req.body, body) || body.type != JsonVal::JOBJ) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+            return;
+        }
+        std::string url = body.get("url") ? body.get("url")->str("") : "";
+        size_t max_chars = body.get("max_chars") ? (size_t)body.get("max_chars")->num(6000) : 6000;
+        if (url.empty()) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing 'url'\"}}");
+            return;
+        }
+        auto fr = q4web::web_fetch(url, max_chars);
+        std::fprintf(stderr, "[Tool] web_fetch(\"%s\") -> %s (status=%d, %zu bytes)\n",
+                     url.c_str(), fr.ok ? "ok" : fr.error.c_str(), fr.status, fr.content.size());
+        std::fflush(stderr);
+        if (!fr.ok) {
+            send_json(sock, 502, "Bad Gateway", "{\"error\":{\"message\":\"" + json_escape(fr.error) + "\"}}");
+            return;
+        }
+        std::string j = "{\"url\":\"" + json_escape(fr.url) + "\",\"title\":\"" + json_escape(fr.title)
+            + "\",\"status\":" + std::to_string(fr.status)
+            + ",\"content\":\"" + json_escape(fr.content) + "\"}";
+        send_json(sock, 200, "OK", j);
+    }
+
     void handle_client(SOCKET sock) {
         try {
             HttpRequest req;
@@ -987,6 +1047,10 @@ class OpenAIServer {
                     handle_model_load(sock, req);
                 } else if (req.method == "POST" && req.path == "/api/model/unload") {
                     handle_model_unload(sock);
+                } else if (req.method == "POST" && req.path == "/api/tools/web_search") {
+                    handle_web_search(sock, req);
+                } else if (req.method == "POST" && req.path == "/api/tools/web_fetch") {
+                    handle_web_fetch(sock, req);
                 } else if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
                     int64_t now = (int64_t)std::time(nullptr);
                     std::string j = "{\"object\":\"list\",\"data\":[";

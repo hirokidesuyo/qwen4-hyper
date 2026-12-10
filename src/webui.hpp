@@ -165,6 +165,10 @@ R"Q4HTML(<body>
       <label for="tgThink">Thinking Mode (&lt;think&gt;)</label>
       <button class="toggle" id="tgThink" aria-label="Toggle Thinking Mode"></button>
     </div>
+    <div class="field-row">
+      <label for="tgWeb">Web Search &amp; Fetch</label>
+      <button class="toggle" id="tgWeb" aria-label="Toggle Web Search and Fetch"></button>
+    </div>
     <div class="field">
       <div class="field-row"><label>Temperature</label><span id="valTemp">0.6</span></div>
       <input type="range" id="inTemp" min="0" max="1.5" step="0.05" value="0.6">
@@ -340,9 +344,9 @@ window.copyCode = btn => {
 // ---- Chunk 2: Chat App & SSE Streaming ----
 R"Q4HTML(
 const STORE_KEY = 'qwen4_hyper_chats_v1';
-const CFG_KEY = 'qwen4_hyper_cfg_v2';
+const CFG_KEY = 'qwen4_hyper_cfg_v3';
 let chats = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
-let cfg = Object.assign({ think: true, temp: 0.6, topP: 0.95, topK: 20, maxTok: -1, sys: '' }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
+let cfg = Object.assign({ think: true, web: true, temp: 0.6, topP: 0.95, topK: 20, maxTok: -1, sys: '' }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
 let activeId = chats.length ? chats[0].id : null;
 let aborter = null;
 let modelId = 'qwen4-35b-a3b';
@@ -367,6 +371,7 @@ function getActive() {
 
 function syncSettingsUI() {
   $('tgThink').classList.toggle('on', !!cfg.think);
+  $('tgWeb').classList.toggle('on', !!cfg.web);
   $('inTemp').value = cfg.temp; $('valTemp').textContent = Number(cfg.temp).toFixed(2);
   $('inTopP').value = cfg.topP; $('valTopP').textContent = Number(cfg.topP).toFixed(2);
   $('inTopK').value = cfg.topK;
@@ -430,6 +435,19 @@ function renderMessages() {
       if (m.reasoning) {
         const openAttr = m.streaming && !m.content ? ' open' : '';
         inner += `<details class="think"${openAttr}><summary>&#9889; Thinking${m.streaming && !m.content ? '...' : ''}</summary><div class="think-body">${escHtml(m.reasoning)}</div></details>`;
+      }
+      if (m.tools && m.tools.length) {
+        for (const t of m.tools) {
+          const ico = t.name === 'web_fetch' ? '&#127760;' : '&#128269;';
+          const st = t.status === 'running' ? ' ...' : (t.status === 'err' ? ' (error)' : '');
+          let body = '';
+          if (t.items && t.items.length) {
+            body = t.items.map(it => `<div style="margin-bottom:6px"><a href="${escHtml(it.url)}" target="_blank" rel="noopener" style="color:#60a5fa">${escHtml(it.title || it.url)}</a><div style="font-size:11px;color:var(--muted)">${escHtml(it.snippet || '')}</div></div>`).join('');
+          } else if (t.summary) {
+            body = `<div style="white-space:pre-wrap;font-size:12px">${escHtml(t.summary)}</div>`;
+          }
+          inner += `<details class="think"${t.status === 'running' ? ' open' : ''}><summary>${ico} ${escHtml(t.name)}: ${escHtml(t.arg || '')}${st}</summary><div class="think-body">${body || 'Running...'}</div></details>`;
+        }
       }
       inner += `<div class="md">${renderMarkdown(m.content || (m.streaming ? '...' : ''))}</div>`;
       bub.innerHTML = inner;
@@ -625,6 +643,58 @@ async function doUnloadModel() {
   }
 }
 
+)Q4HTML",
+// ---- Chunk 4: Streaming & Web Tool Loop ----
+R"Q4HTML(
+const WEB_TOOL_SYS = () => `Today is ${new Date().toISOString().slice(0, 10)}.
+You have access to the following web tools:
+1. web_search: Search the web for up-to-date information. Arguments: {"query": "search query", "max_results": 5}
+2. web_fetch: Fetch and read the text content of a webpage URL. Arguments: {"url": "https://..."}
+
+When you need current facts, web pages, or verification, output ONLY a tool call in this exact format and wait for the result:
+<tool_call>
+{"name": "web_search", "arguments": {"query": "..."}}
+</tool_call>
+Do not fabricate search results. After receiving <tool_response>, answer the user clearly and cite source URLs as markdown links.`;
+
+function parseToolCall(text) {
+  const m = text.match(/<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|$)/);
+  if (!m) return null;
+  const raw = m[1].trim();
+  const s = raw.indexOf('{'), e = raw.lastIndexOf('}');
+  if (s < 0 || e <= s) return null;
+  try {
+    const j = JSON.parse(raw.slice(s, e + 1));
+    if (!j.name) return null;
+    return { name: j.name, args: j.arguments || j.args || {}, fullMatch: m[0], rawJson: raw.slice(s, e + 1) };
+  } catch { return null; }
+}
+
+async function execWebTool(tc, signal) {
+  if (tc.name === 'web_search') {
+    const query = String(tc.args.query || tc.args.q || '').trim();
+    const r = await fetch('/api/tools/web_search', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, max_results: Number(tc.args.max_results) || 5 }), signal
+    });
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));
+    return { arg: query, items: d.results || [], text: d.text || 'No results.' };
+  }
+  if (tc.name === 'web_fetch') {
+    const url = String(tc.args.url || '').trim();
+    const r = await fetch('/api/tools/web_fetch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, max_chars: 6000 }), signal
+    });
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error((d.error && d.error.message) || d.error || ('HTTP ' + r.status));
+    const hdr = d.title ? `Title: ${d.title}\nURL: ${d.url}\n\n` : `URL: ${d.url}\n\n`;
+    return { arg: url, items: [{ title: d.title || url, url: d.url, snippet: (d.content || '').slice(0, 220) }], text: hdr + (d.content || '') };
+  }
+  throw new Error('Unknown tool: ' + tc.name);
+}
+
 function setBusy(busy) {
   const b = $('btnSend');
   b.textContent = busy ? 'Stop' : 'Send';
@@ -634,10 +704,13 @@ function setBusy(busy) {
 async function sendCurrent() {
   const c = getActive();
   const apiMsgs = [];
-  if (cfg.sys && cfg.sys.trim()) apiMsgs.push({ role: 'system', content: cfg.sys.trim() });
+  const sysParts = [];
+  if (cfg.sys && cfg.sys.trim()) sysParts.push(cfg.sys.trim());
+  if (cfg.web) sysParts.push(WEB_TOOL_SYS());
+  if (sysParts.length) apiMsgs.push({ role: 'system', content: sysParts.join('\n\n') });
   for (const m of c.messages) apiMsgs.push({ role: m.role, content: m.content });
 
-  const asst = { role: 'assistant', content: '', reasoning: '', streaming: true, stats: '' };
+  const asst = { role: 'assistant', content: '', reasoning: '', tools: [], streaming: true, stats: '' };
   c.messages.push(asst);
   renderMessages();
 
@@ -648,60 +721,98 @@ async function sendCurrent() {
   let firstTokT = 0, tokCount = 0;
 
   try {
-    const payload = {
-      model: modelId,
-      messages: apiMsgs,
-      stream: true,
-      temperature: Number(cfg.temp),
-      top_p: Number(cfg.topP),
-      top_k: Number(cfg.topK),
-      enable_thinking: !!cfg.think
-    };
-    if (Number(cfg.maxTok) > 0) payload.max_tokens = Number(cfg.maxTok);
+    const maxRounds = cfg.web ? 5 : 1;
+    for (let round = 0; round < maxRounds; round++) {
+      let turnContent = '';
+      const payload = {
+        model: modelId,
+        messages: apiMsgs,
+        stream: true,
+        temperature: Number(cfg.temp),
+        top_p: Number(cfg.topP),
+        top_k: Number(cfg.topK),
+        enable_thinking: !!cfg.think
+      };
+      if (cfg.web) payload.stop = ['</tool_call>'];
+      if (Number(cfg.maxTok) > 0) payload.max_tokens = Number(cfg.maxTok);
 
-    const resp = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: aborter.signal
-    });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: aborter.signal
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
 
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const line of lines) {
-        const l = line.trim();
-        if (!l.startsWith('data:')) continue;
-        const data = l.slice(5).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const j = JSON.parse(data);
-          const ch = j.choices && j.choices[0];
-          if (ch && ch.delta) {
-            if (ch.delta.reasoning_content) {
-              if (!firstTokT) firstTokT = performance.now();
-              asst.reasoning += ch.delta.reasoning_content;
-              tokCount++;
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let turnTok = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          const l = line.trim();
+          if (!l.startsWith('data:')) continue;
+          const data = l.slice(5).trim();
+          if (data === '[DONE]') continue;
+          try {
+            const j = JSON.parse(data);
+            const ch = j.choices && j.choices[0];
+            if (ch && ch.delta) {
+              if (ch.delta.reasoning_content) {
+                if (!firstTokT) firstTokT = performance.now();
+                asst.reasoning += ch.delta.reasoning_content;
+                turnTok++;
+              }
+              if (ch.delta.content) {
+                if (!firstTokT) firstTokT = performance.now();
+                turnContent += ch.delta.content;
+                asst.content = turnContent.replace(/<tool_call>[\s\S]*$/g, '').trimEnd();
+                turnTok++;
+              }
+              renderMessages();
             }
-            if (ch.delta.content) {
-              if (!firstTokT) firstTokT = performance.now();
-              asst.content += ch.delta.content;
-              tokCount++;
-            }
-            renderMessages();
-          }
-          if (j.usage && j.usage.completion_tokens) tokCount = j.usage.completion_tokens;
-        } catch {}
+            if (j.usage && j.usage.completion_tokens) turnTok = j.usage.completion_tokens;
+          } catch {}
+        }
+        const dt = Math.max((performance.now() - (firstTokT || t0)) / 1000, 0.001);
+        $('liveStat').textContent = `${tokCount + turnTok} tok · ${((tokCount + turnTok) / dt).toFixed(1)} tok/s`;
       }
-      const dt = Math.max((performance.now() - (firstTokT || t0)) / 1000, 0.001);
-      $('liveStat').textContent = `${tokCount} tok · ${(tokCount / dt).toFixed(1)} tok/s`;
+      tokCount += turnTok;
+
+      const tc = cfg.web ? parseToolCall(turnContent) : null;
+      if (!tc || round + 1 >= maxRounds) {
+        asst.content = turnContent.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, '').trim();
+        break;
+      }
+
+      const tRec = { name: tc.name, arg: tc.args.query || tc.args.url || '', status: 'running', items: [], summary: '' };
+      asst.tools.push(tRec);
+      asst.content = '';
+      $('liveStat').textContent = `Running ${tc.name}...`;
+      renderMessages();
+
+      let toolRespText = '';
+      try {
+        const res = await execWebTool(tc, aborter.signal);
+        tRec.arg = res.arg;
+        tRec.items = res.items;
+        tRec.status = 'done';
+        toolRespText = res.text;
+      } catch (te) {
+        tRec.status = 'err';
+        tRec.summary = te.message;
+        toolRespText = 'Error: ' + te.message;
+      }
+      renderMessages();
+
+      apiMsgs.push({ role: 'assistant', content: `<tool_call>\n${tc.rawJson}\n</tool_call>` });
+      apiMsgs.push({ role: 'user', content: `<tool_response>\n${toolRespText}\n</tool_response>` });
+      if (asst.reasoning) asst.reasoning += '\n\n';
     }
   } catch (err) {
     if (err.name !== 'AbortError') {
@@ -766,6 +877,7 @@ $('btnExport').onclick = () => {
   a.click();
 };
 $('tgThink').onclick = () => { cfg.think = !cfg.think; syncSettingsUI(); save(); };
+$('tgWeb').onclick = () => { cfg.web = !cfg.web; syncSettingsUI(); save(); };
 $('inTemp').oninput = e => { cfg.temp = +e.target.value; $('valTemp').textContent = cfg.temp.toFixed(2); save(); };
 $('inTopP').oninput = e => { cfg.topP = +e.target.value; $('valTopP').textContent = cfg.topP.toFixed(2); save(); };
 $('inTopK').onchange = e => { cfg.topK = +e.target.value || 20; save(); };
