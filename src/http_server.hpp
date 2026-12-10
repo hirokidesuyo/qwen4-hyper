@@ -842,8 +842,14 @@ class OpenAIServer {
         struct FoundFile { std::string name; std::string path; double size_gb; };
         std::vector<FoundFile> models;
         std::vector<FoundFile> packs;
+        std::vector<FoundFile> profiles;
 
-        auto scan_path = [&](const fs::path& root, int max_depth, bool want_gguf, bool want_pack) {
+        auto push_unique = [](std::vector<FoundFile>& dst, const FoundFile& f) {
+            for (const auto& x : dst) if (x.path == f.path) return;
+            dst.push_back(f);
+        };
+
+        auto scan_path = [&](const fs::path& root, int max_depth, bool want_gguf, bool want_pack, bool want_prof) {
             std::error_code ec;
             if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return;
             for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
@@ -854,17 +860,36 @@ class OpenAIServer {
                 std::string full = it->path().string();
                 uint64_t fsz = it->file_size(ec);
                 if (want_gguf && ends_with_ci(fn, ".gguf") && !is_secondary_shard(fn)) {
-                    models.push_back({ fn, full, (double)fsz / 1073741824.0 });
+                    push_unique(models, { fn, full, (double)fsz / 1073741824.0 });
                     if (models.size() >= 100) break;
                 } else if (want_pack && ends_with_ci(fn, ".pack")) {
-                    packs.push_back({ fn, full, (double)fsz / 1073741824.0 });
+                    push_unique(packs, { fn, full, (double)fsz / 1073741824.0 });
+                } else if (want_prof && ends_with_ci(fn, ".txt") && fsz < 1048576) {
+                    std::string low = fn;
+                    for (char& c : low) c = (char)std::tolower((unsigned char)c);
+                    if (low.find("profile") != std::string::npos || low.find("expert") != std::string::npos) {
+                        push_unique(profiles, { fn, full, (double)fsz / 1073741824.0 });
+                    }
                 }
             }
         };
 
-        scan_path(fs::path(scan_dir), 4, true, true);
+        scan_path(fs::path(scan_dir), 4, true, true, true);
         std::string exe_dir = Qwen4HyperEngine::get_exe_dir();
-        if (exe_dir != scan_dir) scan_path(fs::path(exe_dir), 1, false, true);
+        if (exe_dir != scan_dir) scan_path(fs::path(exe_dir), 1, false, true, true);
+        {
+            std::error_code ec;
+            fs::path sibling_pack = fs::path(scan_dir).parent_path() / "pack";
+            if (fs::exists(sibling_pack, ec) && fs::is_directory(sibling_pack, ec)) {
+                scan_path(sibling_pack, 3, false, true, true);
+            }
+            if (!base_cfg.profile_path.empty()) {
+                fs::path pp(base_cfg.profile_path);
+                if (fs::exists(pp, ec) && fs::is_regular_file(pp, ec)) {
+                    push_unique(profiles, { pp.filename().string(), pp.string(), (double)fs::file_size(pp, ec) / 1073741824.0 });
+                }
+            }
+        }
 
         std::string j = "{\"dir\":\"" + json_escape(scan_dir) + "\",\"models\":[";
         for (size_t i = 0; i < models.size(); ++i) {
@@ -879,6 +904,11 @@ class OpenAIServer {
             if (i) j += ",";
             j += "{\"name\":\"" + json_escape(packs[i].name) + "\",\"path\":\"" + json_escape(packs[i].path)
                + "\",\"size_gb\":" + szbuf + "}";
+        }
+        j += "],\"profiles\":[";
+        for (size_t i = 0; i < profiles.size(); ++i) {
+            if (i) j += ",";
+            j += "{\"name\":\"" + json_escape(profiles[i].name) + "\",\"path\":\"" + json_escape(profiles[i].path) + "\"}";
         }
         j += "]}";
         send_json(sock, 200, "OK", j);

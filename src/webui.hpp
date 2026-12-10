@@ -23,8 +23,13 @@ R"Q4HTML(<!DOCTYPE html>
 html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Yu Gothic UI", Roboto, sans-serif; font-size: 14px; line-height: 1.6; }
 body { display: flex; overflow: hidden; }
 button { font: inherit; color: inherit; cursor: pointer; background: none; border: none; }
-input, textarea { font: inherit; color: inherit; background: var(--bg3); border: 1px solid var(--border); border-radius: 8px; outline: none; }
-input:focus, textarea:focus { border-color: var(--accent); }
+input, textarea, select { font: inherit; color: inherit; background: var(--bg3); border: 1px solid var(--border); border-radius: 8px; outline: none; }
+input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
+.adv-box { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: rgba(255,255,255,.02); }
+.adv-box summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+.adv-box[open] summary { margin-bottom: 10px; color: var(--text); }
+.adv-body { display: flex; flex-direction: column; gap: 10px; }
 
 /* Sidebar */
 .sidebar { width: 260px; background: var(--bg2); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; transition: margin-left .2s; }
@@ -180,7 +185,7 @@ input:focus, textarea:focus { border-color: var(--accent); }
   .hint { justify-content: flex-end; }
   .modal-bg { padding: 10px; }
   .modal { padding: 14px; max-height: 88dvh; }
-  .modal input { font-size: 16px; }
+  .modal input, .modal select { font-size: 16px; }
   .grid4 { grid-template-columns: repeat(2, 1fr); }
 }
 </style>
@@ -269,27 +274,44 @@ R"Q4HTML(<body>
       <button class="icon-btn" id="btnXModal" title="Close">&times;</button>
     </div>
     <div class="field">
-      <label>Scan Folder for GGUF Models</label>
+      <label>Model (.gguf)</label>
       <div class="row">
-        <input type="text" id="inScanDir" placeholder="e.g. D:\polystrata\models">
-        <button class="btn-sec" id="btnScan">Scan</button>
+        <select id="selModel"><option value="">Scanning models...</option></select>
+        <button class="btn-sec" id="btnScanTop" title="Rescan models">&#8635;</button>
       </div>
     </div>
-    <div class="scan-list" id="scanList">
-      <div class="scan-item" style="color:var(--muted);cursor:default">Click Scan to discover .gguf models in a folder.</div>
+    <div class="field">
+      <label>Pack Cache (.pack)</label>
+      <select id="selPack"><option value="">None (no pack cache)</option></select>
     </div>
     <div class="field">
-      <label>Model GGUF Path (single GGUF or Shard 1; Shard 2 auto-detected)</label>
-      <div class="row"><input type="text" id="inModelPath" placeholder="C:\path\to\Qwen4-35B-A3B-...-00001-of-00002.gguf"></div>
+      <label>Expert Profile (.txt)</label>
+      <select id="selProf"><option value="">None</option></select>
     </div>
-    <div class="field">
-      <label>Optional Pack Cache (.pack) <span id="packChips" style="margin-left:6px"></span></label>
-      <div class="row"><input type="text" id="inPackPath" placeholder="Optional: experts.pack (auto-created if new)"></div>
-    </div>
-    <div class="field">
-      <label>Optional Expert Profile (.txt)</label>
-      <div class="row"><input type="text" id="inProfPath" placeholder="Optional: expert-profile.txt"></div>
-    </div>
+    <details class="adv-box">
+      <summary>Folder &amp; Manual Paths</summary>
+      <div class="adv-body">
+        <div class="field">
+          <label>Scan Folder</label>
+          <div class="row">
+            <input type="text" id="inScanDir" placeholder="e.g. D:\polystrata\models">
+            <button class="btn-sec" id="btnScan">Scan</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Model GGUF Path</label>
+          <div class="row"><input type="text" id="inModelPath" placeholder="C:\path\to\model.gguf"></div>
+        </div>
+        <div class="field">
+          <label>Pack Cache Path (.pack)</label>
+          <div class="row"><input type="text" id="inPackPath" placeholder="Optional: experts.pack"></div>
+        </div>
+        <div class="field">
+          <label>Expert Profile Path (.txt)</label>
+          <div class="row"><input type="text" id="inProfPath" placeholder="Optional: expert-profile.txt"></div>
+        </div>
+      </div>
+    </details>
     <div class="grid4">
       <div class="field"><label>VRAM Reserve (MiB)</label><input type="number" id="inVramRes" value="500" min="0" max="16384"></div>
       <div class="field"><label>RAM Budget (0=auto)</label><input type="number" id="inRamExp" value="0" min="0" max="262144"></div>
@@ -617,7 +639,7 @@ function openModelModal() {
     if (lastHealth.threads) $('inThreads').value = lastHealth.threads;
   }
   $('btnUnload').disabled = !modelLoaded;
-  if ($('inScanDir').value.trim()) doScan();
+  doScan();
 }
 window.openModelModal = openModelModal;
 
@@ -625,10 +647,35 @@ function closeModelModal() {
   $('mdlBg').classList.remove('open');
 }
 
+function fillSelect(sel, items, curVal, emptyLabel, labelFn) {
+  sel.innerHTML = '';
+  if (emptyLabel !== null) {
+    const o0 = document.createElement('option');
+    o0.value = '';
+    o0.textContent = emptyLabel;
+    sel.appendChild(o0);
+  }
+  let matched = false;
+  for (const it of items) {
+    const o = document.createElement('option');
+    o.value = it.path;
+    o.textContent = labelFn(it);
+    if (curVal && it.path === curVal) { o.selected = true; matched = true; }
+    sel.appendChild(o);
+  }
+  if (curVal && !matched) {
+    const oc = document.createElement('option');
+    oc.value = curVal;
+    const base = curVal.split(/[\\/]/).pop() || curVal;
+    oc.textContent = base + ' (current)';
+    oc.selected = true;
+    sel.appendChild(oc);
+  }
+}
+
 async function doScan() {
   const dir = $('inScanDir').value.trim();
-  const list = $('scanList');
-  list.innerHTML = '<div class="scan-item" style="color:var(--muted);cursor:default">Scanning...</div>';
+  $('selModel').innerHTML = '<option value="">Scanning...</option>';
   try {
     const r = await fetch('/api/models/scan', {
       method: 'POST',
@@ -637,48 +684,25 @@ async function doScan() {
     });
     const d = await r.json();
     if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
-    list.innerHTML = '';
+    if (d.dir && !$('inScanDir').value.trim()) $('inScanDir').value = d.dir;
     const models = d.models || [];
-    if (!models.length) {
-      list.innerHTML = '<div class="scan-item" style="color:var(--muted);cursor:default">No .gguf models found in this folder.</div>';
-    } else {
-      models.forEach(m => {
-        const it = document.createElement('div');
-        it.className = 'scan-item' + ($('inModelPath').value === m.path ? ' sel' : '');
-        const gb = (m.size_gb != null ? Number(m.size_gb) : (m.size_bytes || 0) / 1073741824).toFixed(2);
-        const isSharded = !!m.sharded || /-00001-of-\d+\.gguf$/i.test(m.name || '');
-        it.innerHTML = `<div><div style="font-weight:600">${escHtml(m.name)}</div><div style="font-size:11px;color:var(--muted);word-break:break-all">${escHtml(m.path)}</div></div><div style="white-space:nowrap;font-size:11px;color:var(--muted)">${gb} GB${isSharded ? ' (sharded)' : ''}</div>`;
-        it.onclick = () => {
-          const prev = $('inModelPath').value;
-          $('inModelPath').value = m.path;
-          if (prev && prev !== m.path) $('inPackPath').value = '';
-          list.querySelectorAll('.scan-item').forEach(x => x.classList.remove('sel'));
-          it.classList.add('sel');
-        };
-        list.appendChild(it);
-      });
+    const packs = d.packs || [];
+    const profiles = d.profiles || [];
+    fillSelect($('selModel'), models, $('inModelPath').value.trim(),
+      models.length ? '-- Select a GGUF model --' : 'No .gguf models found',
+      m => `${m.name} (${Number(m.size_gb || 0).toFixed(2)} GB)`);
+    if (!$('inModelPath').value.trim() && models.length) {
+      $('selModel').value = models[0].path;
+      $('inModelPath').value = models[0].path;
     }
-    const chips = $('packChips');
-    chips.innerHTML = '';
-    const bClr = document.createElement('button');
-    bClr.type = 'button';
-    bClr.className = 'btn-sec';
-    bClr.style.cssText = 'padding:2px 7px;font-size:11px;margin-right:4px';
-    bClr.textContent = 'None';
-    bClr.onclick = () => { $('inPackPath').value = ''; };
-    chips.appendChild(bClr);
-    (d.packs || []).forEach(p => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'btn-sec';
-      b.style.cssText = 'padding:2px 7px;font-size:11px;margin-right:4px';
-      b.textContent = p.name;
-      b.title = p.path;
-      b.onclick = () => { $('inPackPath').value = p.path; };
-      chips.appendChild(b);
-    });
+    fillSelect($('selPack'), packs, $('inPackPath').value.trim(),
+      'None (no pack cache)',
+      p => `${p.name} (${Number(p.size_gb || 0).toFixed(2)} GB)`);
+    fillSelect($('selProf'), profiles, $('inProfPath').value.trim(),
+      'None',
+      p => p.name);
   } catch (e) {
-    list.innerHTML = `<div class="scan-item" style="color:var(--err);cursor:default">Scan error: ${escHtml(e.message)}</div>`;
+    $('selModel').innerHTML = `<option value="">Scan error: ${escHtml(e.message)}</option>`;
   }
 }
 
@@ -980,6 +1004,17 @@ $('btnCloseMdl').onclick = closeModelModal;
 if ($('btnXModal')) $('btnXModal').onclick = closeModelModal;
 $('mdlBg').onclick = e => { if (e.target === $('mdlBg')) closeModelModal(); };
 $('btnScan').onclick = doScan;
+$('btnScanTop').onclick = doScan;
+$('selModel').onchange = e => {
+  const prev = $('inModelPath').value;
+  $('inModelPath').value = e.target.value;
+  if (prev && prev !== e.target.value) {
+    $('inPackPath').value = '';
+    $('selPack').value = '';
+  }
+};
+$('selPack').onchange = e => { $('inPackPath').value = e.target.value; };
+$('selProf').onchange = e => { $('inProfPath').value = e.target.value; };
 $('inScanDir').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doScan(); } });
 $('btnLoadMdl').onclick = doLoadModel;
 $('btnUnload').onclick = doUnloadModel;
