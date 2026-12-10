@@ -340,9 +340,9 @@ window.copyCode = btn => {
 // ---- Chunk 2: Chat App & SSE Streaming ----
 R"Q4HTML(
 const STORE_KEY = 'qwen4_hyper_chats_v1';
-const CFG_KEY = 'qwen4_hyper_cfg_v1';
+const CFG_KEY = 'qwen4_hyper_cfg_v2';
 let chats = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
-let cfg = Object.assign({ think: false, temp: 0.6, topP: 0.95, topK: 20, maxTok: -1, sys: '' }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
+let cfg = Object.assign({ think: true, temp: 0.6, topP: 0.95, topK: 20, maxTok: -1, sys: '' }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
 let activeId = chats.length ? chats[0].id : null;
 let aborter = null;
 let modelId = 'qwen4-35b-a3b';
