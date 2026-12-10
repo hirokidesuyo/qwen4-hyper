@@ -443,13 +443,15 @@ function renderMessages() {
     wrap.className = 'msg ' + m.role;
     const bub = document.createElement('div');
     bub.className = 'bubble';
+    if (m.streaming) bub.dataset.stream = '1';
     if (m.role === 'user') {
       bub.textContent = m.content;
     } else {
       let inner = '';
-      if (m.reasoning) {
-        const openAttr = m.streaming && !m.content ? ' open' : '';
-        inner += `<details class="think"${openAttr}><summary>&#9889; Thinking${m.streaming && !m.content ? '...' : ''}</summary><div class="think-body">${escHtml(m.reasoning)}</div></details>`;
+      if (m.reasoning || m.streaming) {
+        const hide = m.reasoning ? '' : ' style="display:none"';
+        const openAttr = (m.streaming && m.reasoning && !m.content) ? ' open' : '';
+        inner += `<details class="think" data-role="think"${hide}${openAttr}><summary>&#9889; Thinking${m.streaming && !m.content ? '...' : ''}</summary><div class="think-body">${escHtml(m.reasoning || '')}</div></details>`;
       }
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {
@@ -464,7 +466,7 @@ function renderMessages() {
           inner += `<details class="think"${t.status === 'running' ? ' open' : ''}><summary>${ico} ${escHtml(t.name)}: ${escHtml(t.arg || '')}${st}</summary><div class="think-body">${body || 'Running...'}</div></details>`;
         }
       }
-      inner += `<div class="md">${renderMarkdown(m.content || (m.streaming ? '...' : ''))}</div>`;
+      inner += `<div class="md" data-role="md">${renderMarkdown(m.content || (m.streaming ? '...' : ''))}</div>`;
       bub.innerHTML = inner;
     }
     wrap.appendChild(bub);
@@ -484,7 +486,42 @@ function renderMessages() {
     wrap.appendChild(meta);
     box.appendChild(wrap);
   });
-  $('chatScroll').scrollTop = $('chatScroll').scrollHeight;
+  if (autoScroll) $('chatScroll').scrollTop = $('chatScroll').scrollHeight;
+}
+
+let autoScroll = true;
+let streamRaf = 0;
+let lastStreamMd = '';
+$('chatScroll').addEventListener('scroll', () => {
+  const sc = $('chatScroll');
+  const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+  autoScroll = gap < 50;
+});
+
+function scheduleStreamUpdate(asst) {
+  if (streamRaf) return;
+  streamRaf = requestAnimationFrame(() => {
+    streamRaf = 0;
+    const bub = $('chatBox').querySelector('.bubble[data-stream="1"]');
+    if (!bub) { renderMessages(); return; }
+    const td = bub.querySelector('details[data-role="think"]');
+    if (td && asst.reasoning) {
+      if (td.style.display === 'none') {
+        td.style.display = '';
+      }
+      const tb = td.querySelector('.think-body');
+      if (tb) tb.textContent = asst.reasoning;
+      const sm = td.querySelector('summary');
+      if (sm) sm.innerHTML = `&#9889; Thinking${!asst.content ? '...' : ''}`;
+    }
+    const md = bub.querySelector('.md[data-role="md"]');
+    const mdSrc = asst.content || '...';
+    if (md && mdSrc !== lastStreamMd) {
+      lastStreamMd = mdSrc;
+      md.innerHTML = renderMarkdown(mdSrc);
+    }
+    if (autoScroll) $('chatScroll').scrollTop = $('chatScroll').scrollHeight;
+  });
 }
 
 function renderAll() { renderSidebar(); renderMessages(); }
@@ -741,6 +778,8 @@ async function sendCurrent() {
 
   const asst = { role: 'assistant', content: '', reasoning: '', tools: [], streaming: true, stats: '' };
   c.messages.push(asst);
+  autoScroll = true;
+  lastStreamMd = '';
   renderMessages();
 
   aborter = new AbortController();
@@ -804,7 +843,7 @@ async function sendCurrent() {
                 asst.content = turnContent.replace(/<tool_call>[\s\S]*$/g, '').trimEnd();
                 turnTok++;
               }
-              renderMessages();
+              scheduleStreamUpdate(asst);
             }
             if (j.usage && j.usage.completion_tokens) turnTok = j.usage.completion_tokens;
           } catch {}
@@ -854,6 +893,7 @@ async function sendCurrent() {
       asst.content += `\n\n[Error: ${err.message}]`;
     }
   } finally {
+    if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
     asst.streaming = false;
     const totalSec = (performance.now() - t0) / 1000;
     const decSec = Math.max(decodeMs / 1000, 0.001);
