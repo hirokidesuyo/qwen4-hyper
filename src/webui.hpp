@@ -538,12 +538,16 @@ function renderMessages() {
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {
           const ico = t.name === 'web_fetch' ? '&#127760;' : '&#128269;';
-          const st = t.status === 'running' ? ' ...' : (t.status === 'err' ? ' (error)' : '');
+          const chCount = t.chars || (t.rawText ? t.rawText.length : 0);
+          const st = t.status === 'running' ? ' ...' : (t.status === 'err' ? ' (error)' : (chCount ? ` (${chCount.toLocaleString()} chars)` : ''));
           let body = '';
           if (t.items && t.items.length) {
             body = t.items.map(it => `<div style="margin-bottom:6px"><a href="${escHtml(it.url)}" target="_blank" rel="noopener" style="color:#60a5fa">${escHtml(it.title || it.url)}</a><div style="font-size:11px;color:var(--muted)">${escHtml(it.snippet || '')}</div></div>`).join('');
           } else if (t.summary) {
             body = `<div style="white-space:pre-wrap;font-size:12px">${escHtml(t.summary)}</div>`;
+          }
+          if (t.rawText) {
+            body += `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:#60a5fa;user-select:none">送信テキスト全文を表示 (${t.rawText.length.toLocaleString()} chars)</summary><pre style="margin-top:6px;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.45;max-height:320px;overflow:auto;background:rgba(0,0,0,.28);padding:8px;border-radius:6px;color:var(--text)">${escHtml(t.rawText)}</pre></details>`;
           }
           inner += `<details class="think"${t.status === 'running' ? ' open' : ''}><summary>${ico} ${escHtml(t.name)}: ${escHtml(t.arg || '')}${st}</summary><div class="think-body">${body || 'Running...'}</div></details>`;
         }
@@ -1039,6 +1043,8 @@ async function sendCurrent() {
         const res = await execWebTool(tc, aborter.signal);
         tRec.arg = res.arg;
         tRec.items = res.items;
+        tRec.rawText = res.text || '';
+        tRec.chars = tRec.rawText.length;
         tRec.status = 'done';
         toolRespText = res.text;
       } catch (te) {
