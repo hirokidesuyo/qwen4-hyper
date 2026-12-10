@@ -10,7 +10,7 @@ R"Q4HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Qwen4-Hyper Chat</title>
 <style>
 :root {
@@ -19,8 +19,8 @@ R"Q4HTML(<!DOCTYPE html>
   --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
   --user-bg: #1c2d4a; --code-bg: #0b0f14; --radius: 12px;
 }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Yu Gothic UI", Roboto, sans-serif; font-size: 14px; line-height: 1.6; }
+* { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Yu Gothic UI", Roboto, sans-serif; font-size: 14px; line-height: 1.6; }
 body { display: flex; overflow: hidden; }
 button { font: inherit; color: inherit; cursor: pointer; background: none; border: none; }
 input, textarea { font: inherit; color: inherit; background: var(--bg3); border: 1px solid var(--border); border-radius: 8px; outline: none; }
@@ -148,15 +148,51 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .mdl-msg.err { display: block; background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.4); color: #fca5a5; }
 .mdl-msg.ok { display: block; background: rgba(34,197,94,.14); border: 1px solid rgba(34,197,94,.4); color: #86efac; }
 .mdl-msg.info { display: block; background: rgba(59,130,246,.14); border: 1px solid rgba(59,130,246,.4); color: #93c5fd; }
-@media (max-width: 720px) { .sidebar { position: fixed; z-index: 20; height: 100%; } .pills .hide-sm { display: none; } .grid4 { grid-template-columns: repeat(2, 1fr); } }
+.sb-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 30; }
+.sb-backdrop.open { display: block; }
+.sb-close { display: none; width: 32px; height: 32px; border-radius: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 20px; flex-shrink: 0; }
+.sb-close:hover { background: var(--bg3); color: var(--text); }
+.brand-btn { min-width: 0; max-width: 100%; }
+#modelName { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-wrap { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+@media (max-width: 768px) {
+  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(82vw, 300px); height: 100%; height: 100dvh; margin-left: 0; transform: translateX(0); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.5); padding-bottom: env(safe-area-inset-bottom); }
+  .sidebar.hidden { margin-left: 0; transform: translateX(-105%); pointer-events: none; }
+  .sb-close { display: flex; }
+  .sb-settings { max-height: 58%; -webkit-overflow-scrolling: touch; }
+  .sb-del { opacity: .85; }
+  .topbar { height: 50px; padding: 0 10px; gap: 8px; }
+  .brand-btn { padding: 5px 8px; font-size: 12.5px; max-width: 52vw; }
+  .pills { gap: 4px; flex-wrap: nowrap; }
+  .pills .hide-sm { display: none; }
+  .pill { font-size: 10.5px; padding: 2px 7px; white-space: nowrap; }
+  .chat { padding: 14px 10px; gap: 12px; }
+  .chat-inner { gap: 12px; }
+  .empty { padding: 24px 8px; }
+  .empty h1 { font-size: 20px; }
+  .bubble { max-width: 96%; padding: 10px 12px; }
+  .md table { display: block; overflow-x: auto; }
+  .composer-wrap { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .composer { gap: 8px; }
+  .composer textarea { font-size: 16px; padding: 10px 12px; min-height: 44px; }
+  .btn-send { height: 44px; padding: 0 14px; font-size: 14px; }
+  .hint .hide-sm { display: none; }
+  .hint { justify-content: flex-end; }
+  .modal-bg { padding: 10px; }
+  .modal { padding: 14px; max-height: 88dvh; }
+  .modal input { font-size: 16px; }
+  .grid4 { grid-template-columns: repeat(2, 1fr); }
+}
 </style>
 </head>
 )Q4HTML",
 // ---- Chunk 1: Body & Markdown Renderer ----
 R"Q4HTML(<body>
+<div class="sb-backdrop" id="sbBackdrop"></div>
 <aside class="sidebar" id="sidebar">
   <div class="sb-top">
     <button class="btn-new" id="btnNew">+ New Chat</button>
+    <button class="sb-close" id="btnCloseSb" aria-label="Close sidebar">&times;</button>
   </div>
   <div class="sb-list" id="chatList"></div>
   <div class="sb-settings">
@@ -220,7 +256,7 @@ R"Q4HTML(<body>
       <button class="btn-send" id="btnSend">Send</button>
     </div>
     <div class="hint">
-      <span>Qwen4-Hyper Local Web UI &middot; OpenAI-compatible SSE</span>
+      <span class="hide-sm">Qwen4-Hyper Local Web UI &middot; OpenAI-compatible SSE</span>
       <span id="liveStat">Ready</span>
     </div>
   </footer>
@@ -409,6 +445,10 @@ function renderSidebar() {
       }
       if (aborter) aborter.abort();
       activeId = c.id; renderAll();
+      if (window.innerWidth <= 768) {
+        $('sidebar').classList.add('hidden');
+        $('sbBackdrop').classList.remove('open');
+      }
     };
     el.appendChild(d);
   }
@@ -943,12 +983,20 @@ $('btnScan').onclick = doScan;
 $('inScanDir').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doScan(); } });
 $('btnLoadMdl').onclick = doLoadModel;
 $('btnUnload').onclick = doUnloadModel;
-$('btnMenu').onclick = () => $('sidebar').classList.toggle('hidden');
+function setSidebarOpen(open) {
+  $('sidebar').classList.toggle('hidden', !open);
+  $('sbBackdrop').classList.toggle('open', open && window.innerWidth <= 768);
+}
+$('btnMenu').onclick = () => setSidebarOpen($('sidebar').classList.contains('hidden'));
+$('btnCloseSb').onclick = () => setSidebarOpen(false);
+$('sbBackdrop').onclick = () => setSidebarOpen(false);
 $('btnNew').onclick = () => {
   if (aborter) aborter.abort();
   const c = { id: 'c_' + Date.now(), title: 'New Chat', messages: [] };
   chats.unshift(c); activeId = c.id; save(); renderAll();
+  if (window.innerWidth <= 768) setSidebarOpen(false);
 };
+if (window.innerWidth <= 768) setSidebarOpen(false);
 $('btnResetKv').onclick = async () => {
   try { await fetch('/reset', { method: 'POST' }); pollHealth(); $('liveStat').textContent = 'KV/GDN state reset'; } catch {}
 };
