@@ -1878,18 +1878,25 @@ public:
     // routed experts across the chunk so each active weight matrix is read from RAM/NVMe & unpacked ONCE.
     int32_t forward_prefill_batch(const int32_t* tokens, int n_tok, int pos_start, bool need_logits,
                                   float temp = 0.0f, float top_p = 0.95f, int top_k = 20,
-                                  std::mt19937* rng = nullptr, const std::atomic<bool>* cancel_flag = nullptr) {
+                                  std::mt19937* rng = nullptr, const std::atomic<bool>* cancel_flag = nullptr,
+                                  std::function<bool(int, int)> on_progress = nullptr) {
         if (n_tok <= 0) return 0;
+        if (on_progress && !on_progress(0, n_tok)) return 0;
         if (n_tok == 1) {
-            return forward_token(tokens[0], pos_start, need_logits, temp, top_p, top_k, rng);
+            int32_t r = forward_token(tokens[0], pos_start, need_logits, temp, top_p, top_k, rng);
+            if (on_progress) on_progress(1, 1);
+            return r;
         }
         int c0 = 0;
         // Ensure all 40 CUDA Graphs (gdn_graph + shexp_graph) are captured on the very first token
         if (!gdn_graph[0] || !shexp_graph[0]) {
             forward_token(tokens[0], pos_start, false, temp, top_p, top_k, rng);
             c0 = 1;
+            if (on_progress && !on_progress(c0, n_tok)) return 0;
             if (n_tok - c0 == 1) {
-                return forward_token(tokens[1], pos_start + 1, need_logits, temp, top_p, top_k, rng);
+                int32_t r = forward_token(tokens[1], pos_start + 1, need_logits, temp, top_p, top_k, rng);
+                if (on_progress) on_progress(n_tok, n_tok);
+                return r;
             }
         }
 
@@ -2282,6 +2289,10 @@ public:
                         launch(fn_gr_write, 4, 1, 256, aw);
                     }
                 }
+                if (on_progress && ((il + 1) % 8 == 0) && (il + 1 < Q4_N_LAYERS)) {
+                    int est = c0 + (B * (il + 1)) / Q4_N_LAYERS;
+                    on_progress(est, n_tok);
+                }
             }
 
             // 3. If final chunk and logits requested, run Output HC + LM Head on token B - 1
@@ -2331,6 +2342,7 @@ public:
             }
             c0 += B;
             pf_chunks++;
+            if (on_progress && !on_progress(c0, n_tok)) break;
         }
         if (pf_chunks > 0) {
             std::fprintf(stderr, "[Prefill] tok=%d chunks=%d | gpu_s1=%.0fms ram_cpu=%.0fms nvme_wait=%.0fms nvme_cpu=%.0fms | uniq_exp: ram=%d nvme=%d\n",

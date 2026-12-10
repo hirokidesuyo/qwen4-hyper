@@ -998,6 +998,18 @@ async function sendCurrent() {
           if (data === '[DONE]') continue;
           try {
             const j = JSON.parse(data);
+            if (j.prefill) {
+              const pf = j.prefill;
+              const pct = pf.total > 0 ? Math.min(100, Math.round(pf.done * 100 / pf.total)) : 0;
+              const spd = pf.tok_s > 0 ? ` · ${Number(pf.tok_s).toFixed(1)} tok/s` : '';
+              const cInfo = pf.cached > 0 ? ` · ${pf.cached.toLocaleString()} cached` : '';
+              const msg = `Prefilling ${pf.done.toLocaleString()} / ${pf.total.toLocaleString()} tok (${pct}%)${spd}${cInfo}`;
+              $('liveStat').textContent = msg;
+              const bub = $('chatBox').querySelector('.bubble[data-stream="1"] [data-role="md"]');
+              if (bub && !asst.content) {
+                bub.innerHTML = `<div style="font-size:12px;color:var(--muted)">${escHtml(msg)}<div style="margin-top:6px;height:4px;background:rgba(255,255,255,.1);border-radius:99px;overflow:hidden"><div style="height:100%;width:${pct}%;background:var(--accent);transition:width .25s ease"></div></div></div>`;
+              }
+            }
             const ch = j.choices && j.choices[0];
             if (ch && ch.delta) {
               if (ch.delta.reasoning_content) {

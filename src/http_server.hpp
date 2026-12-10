@@ -583,10 +583,26 @@ class OpenAIServer {
         std::mt19937 rng(seed + (uint32_t)rid);
         auto t_pf0 = std::chrono::steady_clock::now();
         size_t pf_new = prompt_ids.size() - start_idx;
+        bool pf_client_dead = false;
+        std::string model_esc = json_escape(model);
+        auto pf_cb = [&](int done, int total) -> bool {
+            if (!stream || pf_client_dead) return !pf_client_dead;
+            double el_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+            double tps = (el_s > 0.05 && done > 0) ? ((double)done / el_s) : 0.0;
+            char pbuf[384];
+            int n = std::snprintf(pbuf, sizeof(pbuf),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"%s\",\"choices\":[],\"prefill\":{\"done\":%d,\"total\":%d,\"cached\":%d,\"tok_s\":%.1f}}\n\n",
+                comp_id.c_str(), (long long)created, model_esc.c_str(), done, total, (int)start_idx, tps);
+            if (n <= 0 || !send_all(sock, pbuf, (size_t)std::min<int>(n, (int)sizeof(pbuf) - 1))) {
+                pf_client_dead = true;
+                return false;
+            }
+            return true;
+        };
         int32_t next_tok = eng.forward_prefill_batch(
             prompt_ids.data() + start_idx, (int)pf_new, pos, true,
-            temp, top_p, top_k, &rng, &stop_flag);
-        bool pf_aborted = stop_flag.load(std::memory_order_relaxed);
+            temp, top_p, top_k, &rng, &stop_flag, stream ? std::function<bool(int, int)>(pf_cb) : nullptr);
+        bool pf_aborted = stop_flag.load(std::memory_order_relaxed) || pf_client_dead;
         if (!pf_aborted) {
             pos += (int)pf_new;
             cached_tokens.insert(cached_tokens.end(), prompt_ids.begin() + (ptrdiff_t)start_idx, prompt_ids.end());
