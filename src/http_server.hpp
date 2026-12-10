@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -386,6 +388,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string model_id = "qwen4-35b-a3b";
+    std::string models_dir;
     bool default_thinking = false;
     float default_temp = 0.0f;
     float default_top_p = 0.95f;
@@ -394,7 +397,8 @@ struct ServerConfig {
 };
 
 class OpenAIServer {
-    Qwen4HyperEngine& eng;
+    std::unique_ptr<Qwen4HyperEngine>& eng_ptr;
+    EngineConfig base_cfg;
     ServerConfig scfg;
     std::atomic<bool>& stop_flag;
 
@@ -402,6 +406,8 @@ class OpenAIServer {
     std::vector<int32_t> cached_tokens; // Strict invariant: cached_tokens.size() == (size_t)pos
     int pos = 0;
     std::atomic<uint64_t> req_counter{0};
+    std::atomic<bool> loading{false};
+    std::string load_error;
 
     static bool is_eos_token(const Qwen4Tokenizer& tok, int32_t id) {
         if (id == tok.eos_id || id == 248044 || id == 248046) return true;
@@ -517,6 +523,12 @@ class OpenAIServer {
         std::string comp_id = (is_chat ? "chatcmpl-" : "cmpl-") + std::to_string(created) + "-" + std::to_string(rid);
 
         std::lock_guard<std::mutex> lock(eng_mtx);
+        if (!eng_ptr) {
+            send_json(sock, 503, "Service Unavailable",
+                "{\"error\":{\"message\":\"No model loaded. Load a GGUF model from the Web UI or POST /api/model/load.\",\"type\":\"server_error\"}}");
+            return;
+        }
+        Qwen4HyperEngine& eng = *eng_ptr;
         eng.cu.check(eng.cu.cuCtxSetCurrent(eng.ctx), "cuCtxSetCurrent");
 
         std::vector<int32_t> prompt_ids = eng.tok.encode(prompt_text);
@@ -756,6 +768,173 @@ class OpenAIServer {
         }
     }
 
+    static std::string derive_model_id(const std::string& path) {
+        size_t sl = path.find_last_of("\\/");
+        std::string fn = (sl == std::string::npos) ? path : path.substr(sl + 1);
+        size_t p = fn.rfind("-00001-of-");
+        if (p != std::string::npos) fn.resize(p);
+        else if (fn.size() > 5 && fn.substr(fn.size() - 5) == ".gguf") fn.resize(fn.size() - 5);
+        return fn.empty() ? "qwen4-35b-a3b" : fn;
+    }
+
+    static bool ends_with_ci(const std::string& s, const std::string& suf) {
+        if (s.size() < suf.size()) return false;
+        size_t off = s.size() - suf.size();
+        for (size_t i = 0; i < suf.size(); ++i) {
+            if (std::tolower((unsigned char)s[off + i]) != std::tolower((unsigned char)suf[i])) return false;
+        }
+        return true;
+    }
+
+    static bool is_secondary_shard(const std::string& fn) {
+        // Skip -00002-of-00002.gguf, -00003-of-..., etc.
+        size_t p = fn.rfind("-of-");
+        if (p == std::string::npos || p < 6) return false;
+        std::string idx = fn.substr(p - 5, 5);
+        for (char c : idx) if (!std::isdigit((unsigned char)c)) return false;
+        return idx != "00001";
+    }
+
+    void handle_models_scan(SOCKET sock, const HttpRequest& req) {
+        namespace fs = std::filesystem;
+        std::string scan_dir;
+        if (!req.body.empty()) {
+            JsonVal body;
+            if (parse_json(req.body, body) && body.type == JsonVal::JOBJ) {
+                if (const JsonVal* d = body.get("dir")) scan_dir = d->str("");
+            }
+        }
+        if (scan_dir.empty()) scan_dir = scfg.models_dir;
+        if (scan_dir.empty() && !base_cfg.shard1_path.empty()) {
+            std::error_code ec;
+            fs::path p(base_cfg.shard1_path);
+            if (p.has_parent_path()) scan_dir = p.parent_path().parent_path().string();
+            if (scan_dir.empty() && p.has_parent_path()) scan_dir = p.parent_path().string();
+        }
+        if (scan_dir.empty()) scan_dir = Qwen4HyperEngine::get_exe_dir();
+
+        struct FoundFile { std::string name; std::string path; double size_gb; };
+        std::vector<FoundFile> models;
+        std::vector<FoundFile> packs;
+
+        auto scan_path = [&](const fs::path& root, int max_depth, bool want_gguf, bool want_pack) {
+            std::error_code ec;
+            if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return;
+            for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+                 !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                if (it.depth() > max_depth) { it.disable_recursion_pending(); continue; }
+                if (!it->is_regular_file(ec)) continue;
+                std::string fn = it->path().filename().string();
+                std::string full = it->path().string();
+                uint64_t fsz = it->file_size(ec);
+                if (want_gguf && ends_with_ci(fn, ".gguf") && !is_secondary_shard(fn)) {
+                    models.push_back({ fn, full, (double)fsz / 1073741824.0 });
+                    if (models.size() >= 100) break;
+                } else if (want_pack && ends_with_ci(fn, ".pack")) {
+                    packs.push_back({ fn, full, (double)fsz / 1073741824.0 });
+                }
+            }
+        };
+
+        scan_path(fs::path(scan_dir), 4, true, true);
+        std::string exe_dir = Qwen4HyperEngine::get_exe_dir();
+        if (exe_dir != scan_dir) scan_path(fs::path(exe_dir), 1, false, true);
+
+        std::string j = "{\"dir\":\"" + json_escape(scan_dir) + "\",\"models\":[";
+        for (size_t i = 0; i < models.size(); ++i) {
+            char szbuf[32]; std::snprintf(szbuf, sizeof(szbuf), "%.2f", models[i].size_gb);
+            if (i) j += ",";
+            j += "{\"name\":\"" + json_escape(models[i].name) + "\",\"path\":\"" + json_escape(models[i].path)
+               + "\",\"size_gb\":" + szbuf + "}";
+        }
+        j += "],\"packs\":[";
+        for (size_t i = 0; i < packs.size(); ++i) {
+            char szbuf[32]; std::snprintf(szbuf, sizeof(szbuf), "%.2f", packs[i].size_gb);
+            if (i) j += ",";
+            j += "{\"name\":\"" + json_escape(packs[i].name) + "\",\"path\":\"" + json_escape(packs[i].path)
+               + "\",\"size_gb\":" + szbuf + "}";
+        }
+        j += "]}";
+        send_json(sock, 200, "OK", j);
+    }
+
+    void handle_model_load(SOCKET sock, const HttpRequest& req) {
+        JsonVal body;
+        if (!parse_json(req.body, body) || body.type != JsonVal::JOBJ) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+            return;
+        }
+        std::string model_path = body.get("model_path") ? body.get("model_path")->str("") : "";
+        if (model_path.empty()) {
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing 'model_path'\"}}");
+            return;
+        }
+
+        EngineConfig ncfg = base_cfg;
+        ncfg.shard1_path  = model_path;
+        ncfg.shard2_path  = body.get("shard2_path")  ? body.get("shard2_path")->str("")  : "";
+        ncfg.pack_path    = body.get("pack_path")    ? body.get("pack_path")->str("")    : "";
+        ncfg.profile_path = body.get("profile_path") ? body.get("profile_path")->str("") : "";
+        if (const JsonVal* v = body.get("vram_reserve")) ncfg.vram_reserve_mib = (int)v->num(ncfg.vram_reserve_mib);
+        if (const JsonVal* v = body.get("ram_experts"))  ncfg.ram_experts_mib  = (int)v->num(0);
+        if (const JsonVal* v = body.get("threads"))      ncfg.cpu_threads      = (int)v->num(0);
+        if (const JsonVal* v = body.get("max_ctx"))      ncfg.max_ctx          = std::max(512, (int)v->num(ncfg.max_ctx));
+        std::string new_model_id = body.get("model_id") ? body.get("model_id")->str("") : "";
+        if (new_model_id.empty()) new_model_id = derive_model_id(model_path);
+
+        std::lock_guard<std::mutex> lock(eng_mtx);
+        loading.store(true, std::memory_order_relaxed);
+        load_error.clear();
+        try {
+            // Free current engine VRAM/RAM first before loading the new model
+            eng_ptr.reset();
+            cached_tokens.clear();
+            pos = 0;
+
+            auto t0 = std::chrono::steady_clock::now();
+            auto next_eng = std::make_unique<Qwen4HyperEngine>();
+            next_eng->init(ncfg);
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+            base_cfg = next_eng->cfg;
+            scfg.model_id = new_model_id;
+            eng_ptr = std::move(next_eng);
+            loading.store(false, std::memory_order_relaxed);
+
+            std::fprintf(stderr, "[Server] Loaded model '%s' in %.2f s | VRAM=%d, RAM=%d, NVMe=%d | Threads=%d\n",
+                         scfg.model_id.c_str(), sec, eng_ptr->n_vram_experts, eng_ptr->n_ram_experts,
+                         Q4_N_LAYERS * Q4_N_EXP - eng_ptr->n_vram_experts - eng_ptr->n_ram_experts,
+                         eng_ptr->cfg.cpu_threads);
+            std::fflush(stderr);
+
+            char sbuf[32]; std::snprintf(sbuf, sizeof(sbuf), "%.2f", sec);
+            std::string j = "{\"status\":\"ok\",\"model\":\"" + json_escape(scfg.model_id)
+                + "\",\"load_sec\":" + sbuf
+                + ",\"vram_experts\":" + std::to_string(eng_ptr->n_vram_experts)
+                + ",\"ram_experts\":" + std::to_string(eng_ptr->n_ram_experts)
+                + ",\"threads\":" + std::to_string(eng_ptr->cfg.cpu_threads)
+                + ",\"max_ctx\":" + std::to_string(eng_ptr->cfg.max_ctx) + "}";
+            send_json(sock, 200, "OK", j);
+        } catch (const std::exception& e) {
+            load_error = e.what();
+            loading.store(false, std::memory_order_relaxed);
+            std::fprintf(stderr, "[Server] Model load failed: %s\n", e.what());
+            std::fflush(stderr);
+            send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}");
+        }
+    }
+
+    void handle_model_unload(SOCKET sock) {
+        std::lock_guard<std::mutex> lock(eng_mtx);
+        eng_ptr.reset();
+        cached_tokens.clear();
+        pos = 0;
+        load_error.clear();
+        std::fprintf(stderr, "[Server] Model unloaded (VRAM/RAM freed).\n");
+        std::fflush(stderr);
+        send_json(sock, 200, "OK", "{\"status\":\"unloaded\"}");
+    }
+
     void handle_client(SOCKET sock) {
         try {
             HttpRequest req;
@@ -765,25 +944,53 @@ class OpenAIServer {
                 } else if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
                     send_html_webui(sock);
                 } else if (req.method == "GET" && req.path == "/health") {
-                    std::string j = "{\"status\":\"ok\",\"model\":\"" + json_escape(scfg.model_id)
-                        + "\",\"max_ctx\":" + std::to_string(eng.cfg.max_ctx)
-                        + ",\"basin_w\":" + std::to_string(std::min(eng.cfg.max_ctx, BASIN_W))
-                        + ",\"vram_experts\":" + std::to_string(eng.n_vram_experts)
-                        + ",\"ram_experts\":" + std::to_string(eng.n_ram_experts)
+                    bool is_loading = loading.load(std::memory_order_relaxed);
+                    bool loaded = (!is_loading && eng_ptr != nullptr);
+                    const char* st_str = is_loading ? "loading" : (loaded ? "ok" : "no_model");
+                    int vram_e = loaded ? eng_ptr->n_vram_experts : 0;
+                    int ram_e  = loaded ? eng_ptr->n_ram_experts  : 0;
+                    int mctx   = loaded ? eng_ptr->cfg.max_ctx    : base_cfg.max_ctx;
+                    int nth    = loaded ? eng_ptr->cfg.cpu_threads : base_cfg.cpu_threads;
+                    std::string j = "{\"status\":\"" + std::string(st_str)
+                        + "\",\"model_loaded\":" + (loaded ? "true" : "false")
+                        + ",\"loading\":" + (is_loading ? "true" : "false")
+                        + ",\"load_error\":\"" + json_escape(load_error)
+                        + "\",\"model\":\"" + json_escape(loaded ? scfg.model_id : "")
+                        + "\",\"model_path\":\"" + json_escape(base_cfg.shard1_path)
+                        + "\",\"pack_path\":\"" + json_escape(base_cfg.pack_path)
+                        + "\",\"profile_path\":\"" + json_escape(base_cfg.profile_path)
+                        + "\",\"models_dir\":\"" + json_escape(scfg.models_dir)
+                        + "\",\"max_ctx\":" + std::to_string(mctx)
+                        + ",\"basin_w\":" + std::to_string(std::min(mctx, BASIN_W))
+                        + ",\"vram_experts\":" + std::to_string(vram_e)
+                        + ",\"ram_experts\":" + std::to_string(ram_e)
+                        + ",\"threads\":" + std::to_string(nth)
                         + ",\"ctx_pos\":" + std::to_string(pos) + "}";
                     send_json(sock, 200, "OK", j);
                 } else if (req.method == "POST" && req.path == "/reset") {
                     std::lock_guard<std::mutex> lock(eng_mtx);
-                    eng.cu.check(eng.cu.cuCtxSetCurrent(eng.ctx), "cuCtxSetCurrent");
-                    eng.reset_state();
+                    if (eng_ptr) {
+                        eng_ptr->cu.check(eng_ptr->cu.cuCtxSetCurrent(eng_ptr->ctx), "cuCtxSetCurrent");
+                        eng_ptr->reset_state();
+                    }
                     cached_tokens.clear();
                     pos = 0;
                     send_json(sock, 200, "OK", "{\"status\":\"reset\"}");
+                } else if (req.method == "POST" && req.path == "/api/models/scan") {
+                    handle_models_scan(sock, req);
+                } else if (req.method == "POST" && req.path == "/api/model/load") {
+                    handle_model_load(sock, req);
+                } else if (req.method == "POST" && req.path == "/api/model/unload") {
+                    handle_model_unload(sock);
                 } else if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
                     int64_t now = (int64_t)std::time(nullptr);
-                    std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(scfg.model_id)
-                        + "\",\"object\":\"model\",\"created\":" + std::to_string(now)
-                        + ",\"owned_by\":\"qwen4-hyper\"}]}";
+                    std::string j = "{\"object\":\"list\",\"data\":[";
+                    if (eng_ptr) {
+                        j += "{\"id\":\"" + json_escape(scfg.model_id)
+                           + "\",\"object\":\"model\",\"created\":" + std::to_string(now)
+                           + ",\"owned_by\":\"qwen4-hyper\"}";
+                    }
+                    j += "]}";
                     send_json(sock, 200, "OK", j);
                 } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
                     handle_chat_or_completion(sock, req, true);
@@ -803,8 +1010,8 @@ class OpenAIServer {
     }
 
 public:
-    OpenAIServer(Qwen4HyperEngine& e, const ServerConfig& cfg, std::atomic<bool>& sf)
-        : eng(e), scfg(cfg), stop_flag(sf) {}
+    OpenAIServer(std::unique_ptr<Qwen4HyperEngine>& e, const EngineConfig& bcfg, const ServerConfig& cfg, std::atomic<bool>& sf)
+        : eng_ptr(e), base_cfg(bcfg), scfg(cfg), stop_flag(sf) {}
 
     int run() {
         WSADATA wsa{};
@@ -843,12 +1050,14 @@ public:
             return 1;
         }
 
+        int mctx = eng_ptr ? eng_ptr->cfg.max_ctx : base_cfg.max_ctx;
         std::fprintf(stderr, "[Server] Web UI  : http://%s:%d/\n"
                              "[Server] API Base: http://%s:%d/v1 (model=%s, max_ctx=%d, BasinKV W=%d)\n"
-                             "[Server] Endpoints: GET /, GET /health, POST /reset, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
+                             "[Server] Endpoints: GET /, GET /health, POST /reset, POST /api/models/scan, POST /api/model/load, POST /api/model/unload, GET /v1/models, POST /v1/chat/completions\n"
                              "[Server] Press Ctrl+C to stop.\n",
                      scfg.host.c_str(), scfg.port,
-                     scfg.host.c_str(), scfg.port, scfg.model_id.c_str(), eng.cfg.max_ctx, std::min(eng.cfg.max_ctx, BASIN_W));
+                     scfg.host.c_str(), scfg.port, (eng_ptr ? scfg.model_id.c_str() : "(none - load via Web UI)"),
+                     mctx, std::min(mctx, BASIN_W));
         std::fflush(stderr);
 
         while (!stop_flag.load(std::memory_order_relaxed)) {

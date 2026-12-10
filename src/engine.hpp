@@ -1746,6 +1746,7 @@ public:
     }
 
     ~Qwen4HyperEngine() {
+        if (ctx && cu.cuCtxSetCurrent) cu.cuCtxSetCurrent(ctx);
         basin.destroy(cu);
         for (int i = 0; i < 16; ++i) if (ple_events[i]) CloseHandle(ple_events[i]);
         if (h_shard2_io != INVALID_HANDLE_VALUE) CloseHandle(h_shard2_io);

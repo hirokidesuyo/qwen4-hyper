@@ -119,7 +119,36 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .btn-send.stop { background: var(--red); }
 .btn-send:disabled { opacity: .5; cursor: not-allowed; }
 .hint { max-width: 860px; margin: 6px auto 0; font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
-@media (max-width: 720px) { .sidebar { position: fixed; z-index: 20; height: 100%; } .pills .hide-sm { display: none; } }
+.brand-btn { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg3); font-weight: 600; font-size: 13px; }
+.brand-btn:hover { border-color: var(--accent); }
+.dot.warn { background: var(--amber); }
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+.modal-bg.open { display: flex; }
+.modal { width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto; background: var(--bg2); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+.modal-hdr { display: flex; align-items: center; justify-content: space-between; }
+.modal-hdr h2 { font-size: 16px; }
+.row { display: flex; gap: 8px; align-items: center; }
+.row input[type="text"] { flex: 1; padding: 7px 10px; font-size: 12.5px; }
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.grid4 input { width: 100%; padding: 6px 8px; font-size: 12px; }
+.scan-list { max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); display: flex; flex-direction: column; }
+.scan-item { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; }
+.scan-item:last-child { border-bottom: none; }
+.scan-item:hover { background: var(--bg3); }
+.scan-item.sel { background: var(--user-bg); border-left: 3px solid var(--accent); }
+.scan-path { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.btn-pri { background: var(--accent); color: #fff; padding: 8px 16px; border-radius: 8px; font-weight: 600; font-size: 13px; }
+.btn-pri:hover { background: var(--accent2); }
+.btn-pri:disabled { opacity: .5; cursor: not-allowed; }
+.btn-sec { background: var(--bg3); border: 1px solid var(--border); padding: 7px 13px; border-radius: 8px; font-size: 12.5px; }
+.btn-sec:hover { border-color: var(--accent); }
+.btn-danger { background: rgba(239,68,68,.15); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); padding: 7px 13px; border-radius: 8px; font-size: 12.5px; }
+.btn-danger:hover { background: rgba(239,68,68,.28); }
+.mdl-msg { font-size: 12px; padding: 8px 10px; border-radius: 8px; display: none; }
+.mdl-msg.err { display: block; background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.4); color: #fca5a5; }
+.mdl-msg.ok { display: block; background: rgba(34,197,94,.14); border: 1px solid rgba(34,197,94,.4); color: #86efac; }
+.mdl-msg.info { display: block; background: rgba(59,130,246,.14); border: 1px solid rgba(59,130,246,.4); color: #93c5fd; }
+@media (max-width: 720px) { .sidebar { position: fixed; z-index: 20; height: 100%; } .pills .hide-sm { display: none; } .grid4 { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
 )Q4HTML",
@@ -166,7 +195,11 @@ R"Q4HTML(<body>
 <div class="main">
   <header class="topbar">
     <button class="icon-btn" id="btnMenu" title="Toggle sidebar">&#9776;</button>
-    <div class="brand"><span class="dot" id="statusDot"></span><span id="modelName">qwen4-hyper</span></div>
+    <button class="brand-btn" id="btnModelMgr" title="Load or switch GGUF model">
+      <span class="dot" id="statusDot"></span>
+      <span id="modelName">Loading...</span>
+      <span style="color:var(--muted);font-size:11px">&#9662;</span>
+    </button>
     <div class="pills">
       <span class="pill hide-sm" id="pillExperts">VRAM - | RAM - | NVMe -</span>
       <span class="pill" id="pillCtx">Ctx 0 / 65536</span>
@@ -187,6 +220,51 @@ R"Q4HTML(<body>
       <span id="liveStat">Ready</span>
     </div>
   </footer>
+</div>
+
+<div class="modal-bg" id="mdlBg">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h2>Model Manager</h2>
+      <button class="icon-btn" id="btnXModal" title="Close">&times;</button>
+    </div>
+    <div class="field">
+      <label>Scan Folder for GGUF Models</label>
+      <div class="row">
+        <input type="text" id="inScanDir" placeholder="e.g. D:\polystrata\models">
+        <button class="btn-sec" id="btnScan">Scan</button>
+      </div>
+    </div>
+    <div class="scan-list" id="scanList">
+      <div class="scan-item" style="color:var(--muted);cursor:default">Click Scan to discover .gguf models in a folder.</div>
+    </div>
+    <div class="field">
+      <label>Model GGUF Path (single GGUF or Shard 1; Shard 2 auto-detected)</label>
+      <div class="row"><input type="text" id="inModelPath" placeholder="C:\path\to\Qwen4-35B-A3B-...-00001-of-00002.gguf"></div>
+    </div>
+    <div class="field">
+      <label>Optional Pack Cache (.pack) <span id="packChips" style="margin-left:6px"></span></label>
+      <div class="row"><input type="text" id="inPackPath" placeholder="Optional: experts.pack (auto-created if new)"></div>
+    </div>
+    <div class="field">
+      <label>Optional Expert Profile (.txt)</label>
+      <div class="row"><input type="text" id="inProfPath" placeholder="Optional: expert-profile.txt"></div>
+    </div>
+    <div class="grid4">
+      <div class="field"><label>VRAM Reserve (MiB)</label><input type="number" id="inVramRes" value="500" min="0" max="16384"></div>
+      <div class="field"><label>RAM Budget (0=auto)</label><input type="number" id="inRamExp" value="0" min="0" max="262144"></div>
+      <div class="field"><label>Threads (0=auto)</label><input type="number" id="inThreads" value="0" min="0" max="64"></div>
+      <div class="field"><label>Max Ctx</label><input type="number" id="inMaxCtx" value="65536" min="512" max="131072"></div>
+    </div>
+    <div class="mdl-msg" id="mdlMsg"></div>
+    <div class="row" style="justify-content:space-between;margin-top:4px">
+      <button class="btn-danger" id="btnUnload">Unload Model</button>
+      <div class="row">
+        <button class="btn-sec" id="btnCloseMdl">Cancel</button>
+        <button class="btn-pri" id="btnLoadMdl">Load Model</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -268,6 +346,8 @@ let cfg = Object.assign({ think: false, temp: 0.6, topP: 0.95, topK: 20, maxTok:
 let activeId = chats.length ? chats[0].id : null;
 let aborter = null;
 let modelId = 'qwen4-35b-a3b';
+let modelLoaded = false;
+let lastHealth = null;
 
 function save() {
   localStorage.setItem(STORE_KEY, JSON.stringify(chats));
@@ -318,6 +398,14 @@ function renderMessages() {
   const c = getActive();
   const box = $('chatBox');
   if (!c.messages.length) {
+    if (!modelLoaded) {
+      box.innerHTML = `<div class="empty">
+        <h1>No Model Loaded</h1>
+        <p>Select a Qwen4-35B-A3B GGUF model to load into VRAM / RAM / NVMe.</p>
+        <button class="btn-pri" onclick="openModelModal()">Load a Model</button>
+      </div>`;
+      return;
+    }
     box.innerHTML = `<div class="empty">
       <h1>Qwen4-Hyper</h1>
       <p>Local hybrid GPU / CPU / NVMe inference for Qwen4-35B-A3B with BasinKV 64K context.</p>
@@ -368,20 +456,163 @@ function renderMessages() {
 
 function renderAll() { renderSidebar(); renderMessages(); }
 window.usePrompt = t => { $('promptInput').value = t; sendMessage(); };
-
+)Q4HTML",
+R"Q4HTML(
 async function pollHealth() {
   try {
     const r = await fetch('/health');
     if (!r.ok) throw 0;
     const d = await r.json();
-    modelId = d.model || modelId;
-    $('statusDot').className = 'dot ok';
-    $('modelName').textContent = modelId;
-    const nvme = Math.max(0, 10240 - (d.vram_experts || 0) - (d.ram_experts || 0));
-    $('pillExperts').textContent = `VRAM ${d.vram_experts} | RAM ${d.ram_experts} | NVMe ${nvme}`;
-    $('pillCtx').textContent = `Ctx ${d.ctx_pos || 0} / ${d.max_ctx || 65536}`;
+    const prevLoaded = modelLoaded;
+    lastHealth = d;
+    modelLoaded = !!d.model_loaded;
+    if (d.loading) {
+      $('statusDot').className = 'dot warn';
+      $('modelName').textContent = 'Loading model...';
+      $('pillExperts').textContent = 'Initializing...';
+    } else if (modelLoaded) {
+      modelId = d.model || modelId;
+      $('statusDot').className = 'dot ok';
+      $('modelName').textContent = modelId;
+      const nvme = Math.max(0, 10240 - (d.vram_experts || 0) - (d.ram_experts || 0));
+      $('pillExperts').textContent = `VRAM ${d.vram_experts} | RAM ${d.ram_experts} | NVMe ${nvme}`;
+      $('pillCtx').textContent = `Ctx ${d.ctx_pos || 0} / ${d.max_ctx || 65536}`;
+    } else {
+      $('statusDot').className = 'dot warn';
+      $('modelName').textContent = 'No model loaded (click to load)';
+      $('pillExperts').textContent = 'No model';
+      $('pillCtx').textContent = 'Ctx 0 / 0';
+    }
+    if (prevLoaded !== modelLoaded) renderMessages();
   } catch {
     $('statusDot').className = 'dot err';
+  }
+}
+
+function showMdlMsg(type, txt) {
+  const el = $('mdlMsg');
+  el.className = 'mdl-msg' + (type ? ' ' + type : '');
+  el.textContent = txt || '';
+}
+
+function openModelModal() {
+  $('mdlBg').classList.add('open');
+  showMdlMsg('', '');
+  if (lastHealth) {
+    if (!$('inScanDir').value && lastHealth.models_dir) $('inScanDir').value = lastHealth.models_dir;
+    if (!$('inModelPath').value && lastHealth.model_path) $('inModelPath').value = lastHealth.model_path;
+    if (!$('inPackPath').value && lastHealth.pack_path) $('inPackPath').value = lastHealth.pack_path;
+    if (!$('inProfPath').value && lastHealth.profile_path) $('inProfPath').value = lastHealth.profile_path;
+    if (lastHealth.max_ctx) $('inMaxCtx').value = lastHealth.max_ctx;
+    if (lastHealth.threads) $('inThreads').value = lastHealth.threads;
+  }
+  $('btnUnload').disabled = !modelLoaded;
+  if ($('inScanDir').value.trim()) doScan();
+}
+window.openModelModal = openModelModal;
+
+function closeModelModal() {
+  $('mdlBg').classList.remove('open');
+}
+
+async function doScan() {
+  const dir = $('inScanDir').value.trim();
+  const list = $('scanList');
+  list.innerHTML = '<div class="scan-item" style="color:var(--muted);cursor:default">Scanning...</div>';
+  try {
+    const r = await fetch('/api/models/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir })
+    });
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    list.innerHTML = '';
+    const models = d.models || [];
+    if (!models.length) {
+      list.innerHTML = '<div class="scan-item" style="color:var(--muted);cursor:default">No .gguf models found in this folder.</div>';
+    } else {
+      models.forEach(m => {
+        const it = document.createElement('div');
+        it.className = 'scan-item' + ($('inModelPath').value === m.path ? ' sel' : '');
+        const gb = (m.size_gb != null ? Number(m.size_gb) : (m.size_bytes || 0) / 1073741824).toFixed(2);
+        const isSharded = !!m.sharded || /-00001-of-\d+\.gguf$/i.test(m.name || '');
+        it.innerHTML = `<div><div style="font-weight:600">${escHtml(m.name)}</div><div style="font-size:11px;color:var(--muted);word-break:break-all">${escHtml(m.path)}</div></div><div style="white-space:nowrap;font-size:11px;color:var(--muted)">${gb} GB${isSharded ? ' (sharded)' : ''}</div>`;
+        it.onclick = () => {
+          $('inModelPath').value = m.path;
+          list.querySelectorAll('.scan-item').forEach(x => x.classList.remove('sel'));
+          it.classList.add('sel');
+        };
+        list.appendChild(it);
+      });
+    }
+    const chips = $('packChips');
+    chips.innerHTML = '';
+    (d.packs || []).forEach(p => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn-sec';
+      b.style.cssText = 'padding:2px 7px;font-size:11px;margin-right:4px';
+      b.textContent = p.name;
+      b.title = p.path;
+      b.onclick = () => { $('inPackPath').value = p.path; };
+      chips.appendChild(b);
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="scan-item" style="color:var(--err);cursor:default">Scan error: ${escHtml(e.message)}</div>`;
+  }
+}
+
+async function doLoadModel() {
+  const model_path = $('inModelPath').value.trim();
+  if (!model_path) { showMdlMsg('err', 'Please enter or select a .gguf model path.'); return; }
+  const btn = $('btnLoadMdl');
+  btn.disabled = true;
+  $('btnUnload').disabled = true;
+  showMdlMsg('info', 'Loading model into VRAM / RAM / NVMe... This may take 10-40 seconds.');
+  try {
+    const body = {
+      model_path,
+      pack_path: $('inPackPath').value.trim(),
+      profile_path: $('inProfPath').value.trim(),
+      vram_reserve_mb: Number($('inVramRes').value) || 0,
+      ram_experts_mb: Number($('inRamExp').value) || 0,
+      threads: Number($('inThreads').value) || 0,
+      max_ctx: Number($('inMaxCtx').value) || 65536
+    };
+    const r = await fetch('/api/model/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    showMdlMsg('ok', `Loaded ${d.model} (VRAM ${d.vram_experts} / RAM ${d.ram_experts} experts)`);
+    await pollHealth();
+    setTimeout(closeModelModal, 600);
+  } catch (e) {
+    showMdlMsg('err', 'Load failed: ' + e.message);
+    await pollHealth();
+  } finally {
+    btn.disabled = false;
+    $('btnUnload').disabled = !modelLoaded;
+  }
+}
+
+async function doUnloadModel() {
+  if (aborter) aborter.abort();
+  $('btnUnload').disabled = true;
+  showMdlMsg('info', 'Unloading model and freeing VRAM/RAM...');
+  try {
+    const r = await fetch('/api/model/unload', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    showMdlMsg('ok', 'Model unloaded. VRAM & RAM freed.');
+    await pollHealth();
+  } catch (e) {
+    showMdlMsg('err', 'Unload failed: ' + e.message);
+  } finally {
+    $('btnUnload').disabled = !modelLoaded;
   }
 }
 
@@ -485,6 +716,7 @@ async function sendCurrent() {
 
 function sendMessage() {
   if (aborter) { aborter.abort(); return; }
+  if (!modelLoaded) { openModelModal(); return; }
   const ta = $('promptInput');
   const txt = ta.value.trim();
   if (!txt) return;
@@ -499,6 +731,14 @@ function sendMessage() {
 }
 
 $('btnSend').onclick = sendMessage;
+$('btnModelMgr').onclick = openModelModal;
+$('btnCloseMdl').onclick = closeModelModal;
+if ($('btnXModal')) $('btnXModal').onclick = closeModelModal;
+$('mdlBg').onclick = e => { if (e.target === $('mdlBg')) closeModelModal(); };
+$('btnScan').onclick = doScan;
+$('inScanDir').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doScan(); } });
+$('btnLoadMdl').onclick = doLoadModel;
+$('btnUnload').onclick = doUnloadModel;
 $('btnMenu').onclick = () => $('sidebar').classList.toggle('hidden');
 $('btnNew').onclick = () => {
   if (aborter) aborter.abort();

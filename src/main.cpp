@@ -66,10 +66,11 @@ static void print_usage() {
         "  --think                   Enable thinking mode (<think>)\n"
         "  --bench [N]               Run decode speed benchmark for N tokens (default: 128)\n"
         "  --chat                    Interactive multi-turn chat mode (KV/GDN state preserved)\n"
-        "  --serve                   Start OpenAI-compatible HTTP/SSE server\n"
+        "  --serve                   Start Web UI & OpenAI-compatible HTTP/SSE server (-m optional)\n"
         "  --host <addr>             Server bind address (default: 127.0.0.1)\n"
         "  --port <N>                Server port (default: 8080)\n"
         "  --model-id <name>         Model ID reported by /v1/models (default: qwen4-35b-a3b)\n"
+        "  --models-dir <path>       Default directory to scan for .gguf models in Web UI\n"
         "  -h, --help                Show this help message\n"
     );
 }
@@ -268,6 +269,8 @@ int main(int argc, char** argv) {
             scfg.port = std::atoi(argv[++i]);
         } else if (a == "--model-id" && need()) {
             scfg.model_id = argv[++i];
+        } else if (a == "--models-dir" && need()) {
+            scfg.models_dir = argv[++i];
         } else if (a == "--threads" && need()) {
             cfg.cpu_threads = std::atoi(argv[++i]);
         } else if (a == "--vram-reserve" && need()) {
@@ -296,23 +299,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (cfg.shard1_path.empty()) {
-        std::fprintf(stderr, "Error: No model GGUF specified. Pass -m <model.gguf> or --shard1 <shard1.gguf>.\n\n");
+    if (cfg.shard1_path.empty() && !serve_mode) {
+        std::fprintf(stderr, "Error: No model GGUF specified. Pass -m <model.gguf> or use --serve to load from Web UI.\n\n");
         print_usage();
         return 1;
     }
 
     try {
-        auto t_load0 = std::chrono::steady_clock::now();
-        auto eng_ptr = std::make_unique<Qwen4HyperEngine>();
-        Qwen4HyperEngine& eng = *eng_ptr;
-        eng.init(cfg);
-        auto t_load1 = std::chrono::steady_clock::now();
-        double load_sec = std::chrono::duration<double>(t_load1 - t_load0).count();
-        std::fprintf(stderr, "[Init] Loaded in %.2f s | Experts: VRAM=%d, RAM=%d, NVMe=%d | Threads=%d | MaxCtx=%d (BasinKV W=%d)\n",
-                     load_sec, eng.n_vram_experts, eng.n_ram_experts,
-                     Q4_N_LAYERS * Q4_N_EXP - eng.n_vram_experts - eng.n_ram_experts,
-                     eng.cfg.cpu_threads, eng.cfg.max_ctx, std::min(eng.cfg.max_ctx, BASIN_W));
+        std::unique_ptr<Qwen4HyperEngine> eng_ptr;
+        if (!cfg.shard1_path.empty()) {
+            auto t_load0 = std::chrono::steady_clock::now();
+            eng_ptr = std::make_unique<Qwen4HyperEngine>();
+            eng_ptr->init(cfg);
+            auto t_load1 = std::chrono::steady_clock::now();
+            double load_sec = std::chrono::duration<double>(t_load1 - t_load0).count();
+            std::fprintf(stderr, "[Init] Loaded in %.2f s | Experts: VRAM=%d, RAM=%d, NVMe=%d | Threads=%d | MaxCtx=%d (BasinKV W=%d)\n",
+                         load_sec, eng_ptr->n_vram_experts, eng_ptr->n_ram_experts,
+                         Q4_N_LAYERS * Q4_N_EXP - eng_ptr->n_vram_experts - eng_ptr->n_ram_experts,
+                         eng_ptr->cfg.cpu_threads, eng_ptr->cfg.max_ctx, std::min(eng_ptr->cfg.max_ctx, BASIN_W));
+        }
 
         std::mt19937 rng(seed);
         int pos = 0;
@@ -325,11 +330,14 @@ int main(int argc, char** argv) {
             scfg.default_seed = seed;
             g_server_stop.store(false, std::memory_order_relaxed);
             g_serving.store(true, std::memory_order_relaxed);
-            q4http::OpenAIServer srv(eng, scfg, g_server_stop);
+            q4http::OpenAIServer srv(eng_ptr, cfg, scfg, g_server_stop);
             int rc = srv.run();
             g_serving.store(false, std::memory_order_relaxed);
             return rc;
-        } else if (bench_mode) {
+        }
+
+        Qwen4HyperEngine& eng = *eng_ptr;
+        if (bench_mode) {
             std::string bp = eng.tok.apply_chat_template(
                 "日本語で日本の四季それぞれの特徴と文化的背景を詳しく解説してください。", false);
             auto ids = eng.tok.encode(bp);
