@@ -1747,11 +1747,31 @@ public:
 
     int32_t sample_top_k_p(const float* logits, int n, float temp, int top_k, float top_p, std::mt19937& rng) {
         int k = std::min(std::max(top_k, 1), n);
-        std::vector<std::pair<float, int32_t>> top(n);
-        for (int i = 0; i < n; ++i) top[i] = {logits[i], i};
-        std::nth_element(top.begin(), top.begin() + k, top.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        top.resize(k);
+        std::vector<std::pair<float, int32_t>> top;
+        if (k <= 1024) {
+            top.reserve(k);
+            auto min_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                return a.first > b.first;
+            };
+            for (int i = 0; i < k; ++i) top.push_back({logits[i], i});
+            std::make_heap(top.begin(), top.end(), min_cmp);
+            float thresh = top[0].first;
+            for (int i = k; i < n; ++i) {
+                float v = logits[i];
+                if (v > thresh) {
+                    std::pop_heap(top.begin(), top.end(), min_cmp);
+                    top.back() = {v, i};
+                    std::push_heap(top.begin(), top.end(), min_cmp);
+                    thresh = top[0].first;
+                }
+            }
+        } else {
+            top.resize(n);
+            for (int i = 0; i < n; ++i) top[i] = {logits[i], i};
+            std::nth_element(top.begin(), top.begin() + k, top.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.resize(k);
+        }
         std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         float mx = top[0].first;
         double sum = 0.0;

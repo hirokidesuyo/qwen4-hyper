@@ -530,6 +530,7 @@ class OpenAIServer {
         }
         Qwen4HyperEngine& eng = *eng_ptr;
         eng.cu.check(eng.cu.cuCtxSetCurrent(eng.ctx), "cuCtxSetCurrent");
+        eng.pool.pin_core(0);
 
         std::vector<int32_t> prompt_ids = eng.tok.encode(prompt_text);
         if (prompt_ids.empty()) {
