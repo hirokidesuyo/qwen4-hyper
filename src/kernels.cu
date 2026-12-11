@@ -1648,11 +1648,20 @@ struct VramExpDesc {
 
 extern "C" __global__ void __launch_bounds__(256)
 moe_vram_gate_up_swiglu_k(VramExpDesc desc, const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ h_q8_out) {
-    // Fused Gate + Up + SwiGLU + Q8_1 Quantize!
+    // Fused Gate + Up + SwiGLU + Q8_1 Quantize with shared-memory xq caching!
     // Grid: dim3(512/32, desc.count) = (16, n_vram), Block: 256 (8 warps, each computes 4 rows -> 32 rows = 1 q8_1 block!)
+    __shared__ block_q8_1 s_xq[64]; // 2048 elems = 64 block_q8_1 (2304 B)
     __shared__ float s_h[32];
     const int k = blockIdx.y;
     if (k >= desc.count) return;
+    // Cooperatively load xq into shared memory (2304 bytes = 576 uint32s -> ~2.25 loads/thread)
+    const uint32_t* xq_u32 = (const uint32_t*)xq;
+    uint32_t* sxq_u32 = (uint32_t*)s_xq;
+    for (int i = threadIdx.x; i < (int)(64 * sizeof(block_q8_1) / 4); i += 256) {
+        sxq_u32[i] = xq_u32[i];
+    }
+    __syncthreads();
+
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int base_r = blockIdx.x * 32;
@@ -1663,8 +1672,8 @@ moe_vram_gate_up_swiglu_k(VramExpDesc desc, const block_q8_1* __restrict__ xq, b
         int r = base_r + lr;
         const uint8_t* gp = (const uint8_t*)desc.gate_ptr[k] + (size_t)r * desc.gate_rb;
         const uint8_t* up = (const uint8_t*)desc.up_ptr[k]   + (size_t)r * desc.up_rb;
-        float g = dot_moe_row(desc.gate_type, gp, xq, 2048, lane);
-        float u = dot_moe_row(desc.up_type,   up, xq, 2048, lane);
+        float g = dot_moe_row(desc.gate_type, gp, s_xq, 2048, lane);
+        float u = dot_moe_row(desc.up_type,   up, s_xq, 2048, lane);
         if (lane == 0) {
             s_h[lr] = (g * sigmoidf(g)) * u;
         }
@@ -1678,7 +1687,16 @@ moe_vram_gate_up_swiglu_k(VramExpDesc desc, const block_q8_1* __restrict__ xq, b
 extern "C" __global__ void __launch_bounds__(128)
 moe_vram_down_acc_k(VramExpDesc desc, const block_q8_1* __restrict__ h_q8, float* __restrict__ fo_vram) {
     // Grid: 2048/4 = 512 blocks, Block: 128 (4 warps = 4 output rows)
-    // Computes ALL desc.count VRAM experts' down projections and accumulates weighted sum in ONE launch!
+    // Caches all desc.count * 16 Q8_1 activation blocks in shared memory!
+    __shared__ block_q8_1 s_hq[128]; // max 8 experts * 16 blocks = 128 blocks (4608 B)
+    const int total_u32 = desc.count * 16 * (int)(sizeof(block_q8_1) / 4);
+    const uint32_t* hq_u32 = (const uint32_t*)h_q8;
+    uint32_t* shq_u32 = (uint32_t*)s_hq;
+    for (int i = threadIdx.x; i < total_u32; i += 128) {
+        shq_u32[i] = hq_u32[i];
+    }
+    __syncthreads();
+
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.x * 4 + warp;
@@ -1687,7 +1705,7 @@ moe_vram_down_acc_k(VramExpDesc desc, const block_q8_1* __restrict__ h_q8, float
     float acc = 0.0f;
     for (int k = 0; k < desc.count; ++k) {
         const uint8_t* dp = (const uint8_t*)desc.down_ptr[k] + (size_t)r * desc.down_rb;
-        float v = dot_moe_row(desc.down_type, dp, h_q8 + k * 16, 512, lane);
+        float v = dot_moe_row(desc.down_type, dp, s_hq + k * 16, 512, lane);
         acc = fmaf(desc.weight[k], v, acc);
     }
     if (lane == 0) fo_vram[r] = acc;
@@ -1721,7 +1739,7 @@ moe_combine_k(float* __restrict__ fo_shexp, const float* __restrict__ sg,
     fo_shexp[i] = v;
 }
 
-// ---- 8. Fast GPU Argmax over 248320 vocab ----
+// ---- 8. Fast Parallel GPU Argmax & Exact Top-64 Sampling over 248320 vocab ----
 extern "C" __global__ void __launch_bounds__(256)
 argmax_k(const float* __restrict__ logits, int n, int32_t* __restrict__ out_id) {
     __shared__ float s_val[256];
@@ -1746,4 +1764,129 @@ argmax_k(const float* __restrict__ logits, int n, int32_t* __restrict__ out_id) 
         __syncthreads();
     }
     if (tid == 0) out_id[0] = s_idx[0];
+}
+
+// 2-Stage Parallel Argmax (Grid=32, Block=256 -> Grid=1, Block=32)
+extern "C" __global__ void __launch_bounds__(256)
+argmax_s1_k(const float* __restrict__ logits, int n, float* __restrict__ tmp_v, int32_t* __restrict__ tmp_i) {
+    __shared__ float smem[8];
+    __shared__ int   sidx[8];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float bv = -1e30f;
+    int   bi = 0;
+    for (int i = blockIdx.x * 256 + tid; i < n; i += 32 * 256) {
+        float v = logits[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    warp_argmax(bv, bi);
+    if (lane == 0) { smem[warp] = bv; sidx[warp] = bi; }
+    __syncthreads();
+    if (tid < 32) {
+        float mv = (tid < 8) ? smem[tid] : -1e30f;
+        int   mi = (tid < 8) ? sidx[tid] : 0;
+        warp_argmax(mv, mi);
+        if (tid == 0) {
+            tmp_v[blockIdx.x] = mv;
+            tmp_i[blockIdx.x] = mi;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+argmax_s2_k(const float* __restrict__ tmp_v, const int32_t* __restrict__ tmp_i, int32_t* __restrict__ out_id) {
+    int tid = threadIdx.x;
+    float v = tmp_v[tid];
+    int   i = tmp_i[tid];
+    warp_argmax(v, i);
+    if (tid == 0) out_id[0] = i;
+}
+
+// 2-Stage Exact GPU Top-64 for zero-overhead Web UI / sampling CUDA Graph!
+// Stage 1: Grid=32, Block=256 -> extracts top-16 per block (512 total candidates)
+extern "C" __global__ void __launch_bounds__(256)
+topk64_s1_k(const float* __restrict__ logits, int n, float* __restrict__ tmp_v, int32_t* __restrict__ tmp_i) {
+    __shared__ float smem[8];
+    __shared__ int   stid[8];
+    __shared__ int   win_tid;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float v0 = -1e30f, v1 = -1e30f;
+    int   i0 = -1,     i1 = -1;
+    for (int i = blockIdx.x * 256 + tid; i < n; i += 32 * 256) {
+        float v = logits[i];
+        if (v > v0) {
+            v1 = v0; i1 = i0;
+            v0 = v;  i0 = i;
+        } else if (v > v1) {
+            v1 = v;  i1 = i;
+        }
+    }
+
+    const int out_base = blockIdx.x * 16;
+    for (int k = 0; k < 16; ++k) {
+        float bv = v0;
+        int   bt = tid;
+        warp_argmax(bv, bt);
+        if (lane == 0) { smem[warp] = bv; stid[warp] = bt; }
+        __syncthreads();
+        if (tid < 32) {
+            float mv = (tid < 8) ? smem[tid] : -1e30f;
+            int   mt = (tid < 8) ? stid[tid] : 0;
+            warp_argmax(mv, mt);
+            if (tid == 0) win_tid = mt;
+        }
+        __syncthreads();
+        if (tid == win_tid) {
+            tmp_v[out_base + k] = v0;
+            tmp_i[out_base + k] = i0;
+            v0 = v1; i0 = i1;
+            v1 = -1e30f; i1 = -1;
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2: Grid=1, Block=256 -> reduces 512 candidates to sorted Top-64 (val, idx)
+extern "C" __global__ void __launch_bounds__(256)
+topk64_s2_k(const float* __restrict__ tmp_v, const int32_t* __restrict__ tmp_i,
+            float* __restrict__ out_v, int32_t* __restrict__ out_i) {
+    __shared__ float smem[8];
+    __shared__ int   stid[8];
+    __shared__ int   win_tid;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float v0 = tmp_v[tid],       v1 = tmp_v[tid + 256];
+    int   i0 = tmp_i[tid],       i1 = tmp_i[tid + 256];
+    if (v1 > v0) {
+        float tv = v0; v0 = v1; v1 = tv;
+        int   ti = i0; i0 = i1; i1 = ti;
+    }
+
+    for (int k = 0; k < 64; ++k) {
+        float bv = v0;
+        int   bt = tid;
+        warp_argmax(bv, bt);
+        if (lane == 0) { smem[warp] = bv; stid[warp] = bt; }
+        __syncthreads();
+        if (tid < 32) {
+            float mv = (tid < 8) ? smem[tid] : -1e30f;
+            int   mt = (tid < 8) ? stid[tid] : 0;
+            warp_argmax(mv, mt);
+            if (tid == 0) win_tid = mt;
+        }
+        __syncthreads();
+        if (tid == win_tid) {
+            out_v[k] = v0;
+            out_i[k] = i0;
+            v0 = v1; i0 = i1;
+            v1 = -1e30f; i1 = -1;
+        }
+        __syncthreads();
+    }
 }

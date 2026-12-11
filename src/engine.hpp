@@ -18,6 +18,7 @@
 #include "cpu_experts.hpp"
 #include "tokenizer.hpp"
 #include "basin_kv.hpp"
+#include <psapi.h>
 
 // Exact architecture geometry for Qwen4-35B-A3B
 constexpr int Q4_N_LAYERS    = 40;
@@ -175,6 +176,10 @@ public:
     CUfunction fn_swiglu_q8_1 = nullptr;
     CUfunction fn_moe_combine = nullptr;
     CUfunction fn_argmax = nullptr;
+    CUfunction fn_argmax_s1 = nullptr;
+    CUfunction fn_argmax_s2 = nullptr;
+    CUfunction fn_topk64_s1 = nullptr;
+    CUfunction fn_topk64_s2 = nullptr;
 
     EngineConfig cfg;
     GgufFile gg1, gg2;
@@ -196,6 +201,30 @@ public:
     // VRAM allocations to free
     std::vector<CUdeviceptr> vram_allocs;
     std::vector<uint8_t*>    ram_slabs;
+    std::vector<std::pair<uint8_t*, size_t>> ram_slab_ranges;
+    size_t                   total_ram_slab_bytes = 0;
+
+    // Detect if Windows trimmed our WorkingSet (e.g. during idle/sleep/memory pressure) and bulk-prefetch RAM experts back
+    void ensure_ram_resident() {
+        if (total_ram_slab_bytes == 0 || ram_slab_ranges.empty()) return;
+        PROCESS_MEMORY_COUNTERS pmc{};
+        pmc.cb = sizeof(pmc);
+        if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return;
+        if (pmc.WorkingSetSize >= (total_ram_slab_bytes * 7) / 10) return;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(ram_slab_ranges.size());
+        for (const auto& kv : ram_slab_ranges) {
+            if (kv.first && kv.second > 0) {
+                ranges.push_back(WIN32_MEMORY_RANGE_ENTRY{ kv.first, kv.second });
+            }
+        }
+        if (!ranges.empty()) {
+            PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)ranges.size(), ranges.data(), 0);
+            std::fprintf(stderr, "[Mem] WorkingSet trimmed (%zu MiB < %zu MiB), bulk-prefetched RAM experts back into RAM\n",
+                         (size_t)(pmc.WorkingSetSize / 1048576ull), (size_t)(total_ram_slab_bytes / 1048576ull));
+            std::fflush(stderr);
+        }
+    }
 
     // Dynamic VRAM LRU ring (promotes hot session-specific static-RAM experts asynchronously via PCIe!)
     static constexpr int VRAM_LRU_SLOTS = 384;
@@ -221,18 +250,19 @@ public:
     uint64_t pack_off[Q4_N_LAYERS][Q4_N_EXP]{};
     HANDLE io_events[24]{};
 
-    // Captured CUDA Graphs (all 40 layers + 40 Shared Experts + LM Head!)
+    // Captured CUDA Graphs (all 40 layers + 40 Shared Experts + LM Head Greedy & Top-64 Sample!)
     CUgraphExec gdn_graph[Q4_N_LAYERS]{};
     CUgraphExec shexp_graph[Q4_N_LAYERS]{};
     CUgraphExec lm_graph_greedy = nullptr;
+    CUgraphExec lm_graph_sample = nullptr;
 
     // Device-side token position for Full Attention CUDA Graphs
     CUdeviceptr d_pos = 0;
     int32_t*    h_pos = nullptr;
 
-    // 2048-entry direct-mapped RAM cache + QD=16 async OVERLAPPED ReadFile for PLE n-gram rows (overlaps ALL of blk.0!)
+    // 65536-entry direct-mapped RAM cache + QD=16 async OVERLAPPED ReadFile for PLE n-gram rows (overlaps ALL of blk.0!)
     struct PleCacheEntry { uint64_t row = UINT64_MAX; float vals[Q4_PLE_HDIM]; };
-    static constexpr int PLE_CACHE_SIZE = 16384;
+    static constexpr int PLE_CACHE_SIZE = 65536;
     std::vector<PleCacheEntry> ple_cache;
     HANDLE h_shard2_io = INVALID_HANDLE_VALUE;
     uint64_t ple_table_file_off = 0;
@@ -243,6 +273,7 @@ public:
     uint64_t ple_miss_rows[16]{};
     int ple_miss_h[16]{};
     int ple_n_miss = 0;
+    int ple_n_io = 0;
 
     // Persistent state in VRAM
     CUdeviceptr d_gdn_past[30]{};
@@ -263,6 +294,9 @@ public:
     CUdeviceptr d_sh_g = 0, d_sh_u = 0, d_sh_xq = 0, d_sg = 0;
     CUdeviceptr d_vram_h = 0, d_vram_hq = 0;
     CUdeviceptr d_logits = 0, d_argmax = 0;
+    CUdeviceptr d_topk_tmp_v = 0, d_topk_tmp_i = 0;
+    CUdeviceptr d_topk_pkg = 0, d_topk_out_v = 0, d_topk_out_i = 0;
+    static constexpr size_t TOPK_PKG_BYTES = 64 * sizeof(float) + 64 * sizeof(int32_t);
 
     // Pinned host buffers for zero-stall GPU<->CPU sync
     float*   h_r = nullptr;
@@ -273,6 +307,9 @@ public:
     float*   h_fo_cpu = nullptr;
     float*   h_logits = nullptr;
     int32_t* h_argmax = nullptr;
+    uint8_t* h_topk_pkg = nullptr;
+    float*   h_topk_vals = nullptr;
+    int32_t* h_topk_ids = nullptr;
 
     // CPU scratchpad for cold experts
     CpuBlockQ8K cpu_xq[8];          // 2048 / 256
@@ -638,6 +675,10 @@ public:
         gf(fn_swiglu_q8_1, "swiglu_q8_1_k");
         gf(fn_moe_combine, "moe_combine_k");
         gf(fn_argmax, "argmax_k");
+        gf(fn_argmax_s1, "argmax_s1_k");
+        gf(fn_argmax_s2, "argmax_s2_k");
+        gf(fn_topk64_s1, "topk64_s1_k");
+        gf(fn_topk64_s2, "topk64_s2_k");
 
         printf("[qwen4-hyper] GPU: %s | Kernel: %s | Opening GGUF...\n", devname, kpath.c_str());
         gg1.load(cfg.shard1_path, true);
@@ -875,6 +916,11 @@ public:
         d_vram_hq    = dalloc(8 * (Q4_FFN_DIM / 32) * 36);
         d_logits     = dalloc(Q4_VOCAB * sizeof(float));
         d_argmax     = dalloc(sizeof(int32_t));
+        d_topk_tmp_v = dalloc(512 * sizeof(float));
+        d_topk_tmp_i = dalloc(512 * sizeof(int32_t));
+        d_topk_pkg   = dalloc(TOPK_PKG_BYTES);
+        d_topk_out_v = d_topk_pkg;
+        d_topk_out_i = d_topk_pkg + 64 * sizeof(float);
         d_pos        = dalloc(3 * sizeof(int32_t)); // [0]=pos, [1]=kv_slot, [2]=kv_len
         basin.init_pinned(cu);
         ple_cache.resize(PLE_CACHE_SIZE);
@@ -894,6 +940,9 @@ public:
         halloc((void**)&h_fo_cpu, Q4_N_EMBD * sizeof(float));
         halloc((void**)&h_logits, Q4_VOCAB * sizeof(float));
         halloc((void**)&h_argmax, sizeof(int32_t));
+        halloc((void**)&h_topk_pkg, TOPK_PKG_BYTES);
+        h_topk_vals = (float*)h_topk_pkg;
+        h_topk_ids  = (int32_t*)(h_topk_pkg + 64 * sizeof(float));
         halloc((void**)&h_pos, 3 * sizeof(int32_t));
 
         // Start spin-wait thread pool (before place_experts so RAM packing runs in parallel!)
@@ -1114,7 +1163,7 @@ public:
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
         GlobalMemoryStatusEx(&ms);
-        size_t safe_ram = (ms.ullAvailPhys > 768ull * 1048576ull) ? (ms.ullAvailPhys - 768ull * 1048576ull) : 0;
+        size_t safe_ram = (ms.ullAvailPhys > 1536ull * 1048576ull) ? (ms.ullAvailPhys - 1536ull * 1048576ull) : 0;
         size_t total_ram_budget = (cfg.ram_experts_mib > 0)
             ? std::min((size_t)cfg.ram_experts_mib * 1048576ull, safe_ram)
             : safe_ram;
@@ -1130,6 +1179,8 @@ public:
             lru_slab = (uint8_t*)_aligned_malloc(lru_bytes, 4096);
             if (lru_slab) {
                 ram_slabs.push_back(lru_slab);
+                ram_slab_ranges.push_back({ lru_slab, lru_bytes });
+                total_ram_slab_bytes += lru_bytes;
                 total_ram_budget -= lru_bytes;
             }
         }
@@ -1147,6 +1198,8 @@ public:
             uint8_t* slab = (uint8_t*)_aligned_malloc(ram_need, 4096);
             if (slab) {
                 ram_slabs.push_back(slab);
+                ram_slab_ranges.push_back({ slab, ram_need });
+                total_ram_slab_bytes += ram_need;
                 size_t ram_start = idx;
                 size_t ram_count = ram_end - ram_start;
                 std::vector<size_t> offs(ram_count);
@@ -1311,7 +1364,9 @@ public:
         }
         ple_ring[pos & 31] = token;
         ple_n_miss = 0;
+        ple_n_io = 0;
 
+        bool use_ov = false; // OS-cached mmap + PrefetchVirtualMemory beats overlapped ReadFile on Windows page cache
         WIN32_MEMORY_RANGE_ENTRY ranges[16];
         for (int ng = 2; ng <= 3; ++ng) {
             uint64_t mixed = (uint64_t)ctx_tok[0] * gg1.ple_mult[0];
@@ -1320,37 +1375,56 @@ public:
             for (int g = 0; g < 8; ++g) {
                 int h = base + g;
                 uint64_t row = (mixed % gg1.ple_vocab_sizes[h]) + gg1.ple_offsets[h];
-                PleCacheEntry& ce = ple_cache[(row * 11400714819323198485ULL) >> 50]; // 2048-entry hash
+                PleCacheEntry& ce = ple_cache[(row * 11400714819323198485ULL) >> 48]; // 65536-entry hash
                 if (ce.row == row) {
                     std::memcpy(h_ple_emb + h * Q4_PLE_HDIM, ce.vals, Q4_PLE_HDIM * sizeof(float));
                 } else {
                     int idx = ple_n_miss++;
                     ple_miss_rows[idx] = row;
                     ple_miss_h[idx] = h;
-                    ranges[idx].VirtualAddress = (PVOID)(h_ple_table + row * ple_row_bytes);
-                    ranges[idx].NumberOfBytes  = ple_row_bytes;
+                    if (use_ov) {
+                        uint64_t foff = ple_table_file_off + row * ple_row_bytes;
+                        ple_ovs[idx] = OVERLAPPED{};
+                        ple_ovs[idx].Offset     = (DWORD)(foff & 0xFFFFFFFFull);
+                        ple_ovs[idx].OffsetHigh = (DWORD)(foff >> 32);
+                        ple_ovs[idx].hEvent     = ple_events[idx];
+                        ResetEvent(ple_events[idx]);
+                        DWORD got = 0;
+                        BOOL ok = ReadFile(h_shard2_io, ple_io_buf[idx], (DWORD)ple_row_bytes, &got, &ple_ovs[idx]);
+                        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                            ple_wait_ev[ple_n_io++] = ple_events[idx];
+                        }
+                    } else {
+                        ranges[idx].VirtualAddress = (PVOID)(h_ple_table + row * ple_row_bytes);
+                        ranges[idx].NumberOfBytes  = ple_row_bytes;
+                    }
                 }
             }
         }
-        if (ple_n_miss > 0) {
+        if (!use_ov && ple_n_miss > 0) {
             PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)ple_n_miss, ranges, 0);
         }
     }
 
     void finish_ple_reads() {
         if (ple_n_miss > 0) {
+            bool use_ov = false;
+            if (use_ov && ple_n_io > 0) {
+                WaitForMultipleObjects((DWORD)ple_n_io, ple_wait_ev, TRUE, INFINITE);
+            }
             for (int i = 0; i < ple_n_miss; ++i) {
                 int h = ple_miss_h[i];
                 uint64_t row = ple_miss_rows[i];
                 float* dst = h_ple_emb + h * Q4_PLE_HDIM;
-                const uint8_t* src = h_ple_table + row * ple_row_bytes;
+                const uint8_t* src = use_ov ? ple_io_buf[i] : (h_ple_table + row * ple_row_bytes);
                 if (ple_table_type == GGML_IQ4_NL) dequant_iq4_nl_row(src, dst, Q4_PLE_HDIM);
                 else dequant_q8_0_row(src, dst, Q4_PLE_HDIM);
-                PleCacheEntry& ce = ple_cache[(row * 11400714819323198485ULL) >> 50];
+                PleCacheEntry& ce = ple_cache[(row * 11400714819323198485ULL) >> 48];
                 ce.row = row;
                 std::memcpy(ce.vals, dst, Q4_PLE_HDIM * sizeof(float));
             }
             ple_n_miss = 0;
+            ple_n_io = 0;
         }
         cu.cuMemcpyHtoDAsync_v2(d_ple_emb, h_ple_emb, Q4_N_EMBD * sizeof(float), st);
     }
@@ -1693,6 +1767,28 @@ public:
                 }
                 quantize_row_q8_K_avx2(h_xn, cpu_xq, Q4_N_EMBD);
 
+                auto run_phase_a_2rows = [&](const int* sub_k, int n_sub, auto dot_2r) {
+                    int total_gu = n_sub * Q4_FFN_DIM;
+                    constexpr int nb_in = Q4_N_EMBD >> 8;
+                    pool.run([&](int tid, int nt) {
+                        int r0 = (total_gu * tid) / nt;
+                        int r1 = (total_gu * (tid + 1)) / nt;
+                        for (int idx = r0; idx < r1; ++idx) {
+                            int sk = idx / Q4_FFN_DIM;
+                            int k = sub_k[sk];
+                            int r = idx - sk * Q4_FFN_DIM;
+                            const ExpertLoc& ex = L.experts[cpu_ids[k]];
+                            if (r + 2 < Q4_FFN_DIM) {
+                                _mm_prefetch((const char*)(ex.host_gate + (size_t)(r + 2) * L.gate_rb), _MM_HINT_T0);
+                                _mm_prefetch((const char*)(ex.host_up   + (size_t)(r + 2) * L.up_rb),   _MM_HINT_T0);
+                            }
+                            float g, u;
+                            dot_2r(ex.host_gate + (size_t)r * L.gate_rb, ex.host_up + (size_t)r * L.up_rb, cpu_xq, nb_in, g, u);
+                            cpu_h[k][r] = fast_silu(g) * u;
+                        }
+                    });
+                };
+
                 auto run_phase_a_t = [&](const int* sub_k, int n_sub, auto dot_g, auto dot_u) {
                     int total_gu = n_sub * Q4_FFN_DIM;
                     constexpr int nb_in = Q4_N_EMBD >> 8;
@@ -1719,12 +1815,12 @@ public:
                     if (n_sub <= 0) return;
                     if (L.gate_type == L.up_type) {
                         switch (L.gate_type) {
-                            case GGML_IQ3_S:   { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq3_s_q8_K(p,x,nb); };   run_phase_a_t(sub_k, n_sub, f, f); return; }
-                            case GGML_IQ3_XXS: { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq3_xxs_q8_K(p,x,nb); }; run_phase_a_t(sub_k, n_sub, f, f); return; }
-                            case GGML_IQ2_S:   { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_s_q8_K(p,x,nb); };   run_phase_a_t(sub_k, n_sub, f, f); return; }
-                            case GGML_IQ2_XS:  { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_xs_q8_K(p,x,nb); };  run_phase_a_t(sub_k, n_sub, f, f); return; }
-                            case GGML_IQ2_XXS: { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_xxs_q8_K(p,x,nb); }; run_phase_a_t(sub_k, n_sub, f, f); return; }
-                            case GGML_IQ1_M:   { auto f = [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq1_m_q8_K(p,x,nb); };   run_phase_a_t(sub_k, n_sub, f, f); return; }
+                            case GGML_IQ3_S:   run_phase_a_t(sub_k, n_sub, cpu_dot_iq3_s_q8_K,   cpu_dot_iq3_s_q8_K);   return;
+                            case GGML_IQ3_XXS: run_phase_a_t(sub_k, n_sub, cpu_dot_iq3_xxs_q8_K, cpu_dot_iq3_xxs_q8_K); return;
+                            case GGML_IQ2_S:   run_phase_a_t(sub_k, n_sub, cpu_dot_iq2_s_q8_K,   cpu_dot_iq2_s_q8_K);   return;
+                            case GGML_IQ2_XS:  run_phase_a_t(sub_k, n_sub, cpu_dot_iq2_xs_q8_K,  cpu_dot_iq2_xs_q8_K);  return;
+                            case GGML_IQ2_XXS: run_phase_a_t(sub_k, n_sub, cpu_dot_iq2_xxs_q8_K, cpu_dot_iq2_xxs_q8_K); return;
+                            case GGML_IQ1_M:   run_phase_a_t(sub_k, n_sub, cpu_dot_iq1_m_q8_K,   cpu_dot_iq1_m_q8_K);   return;
                             default: break;
                         }
                     }
@@ -1733,8 +1829,8 @@ public:
                         [&](const uint8_t* p, const CpuBlockQ8K* x, int) { return cpu_dot_quant(L.up_type,   p, x, Q4_N_EMBD); });
                 };
 
-                // Phase B: Expert-outer, row-inner Down projection (template-hoisted quant type!)
-                auto run_phase_b_t = [&](const int* sub_k, int n_sub, bool init_out, auto dot_d) {
+                // Phase B: Expert-outer 1-row Down projection (avoids YMM register spilling on AVX2!)
+                auto run_phase_b_t = [&](const int* sub_k, int n_sub, bool init_out, auto dot_fn) {
                     if (n_sub <= 0) return;
                     constexpr int nb_ffn = Q4_FFN_DIM >> 8;
                     pool.run([&](int tid, int nt) {
@@ -1746,8 +1842,8 @@ public:
                             const ExpertLoc& ex0 = L.experts[cpu_ids[k0]];
                             float w0 = cpu_w[k0];
                             for (int r = r0; r < r1; ++r) {
-                                if (r + 4 < r1) _mm_prefetch((const char*)(ex0.host_down + (size_t)(r + 4) * L.down_rb), _MM_HINT_T0);
-                                h_fo_cpu[r] = w0 * dot_d(ex0.host_down + (size_t)r * L.down_rb, cpu_hq[k0], nb_ffn);
+                                if (r + 3 < r1) _mm_prefetch((const char*)(ex0.host_down + (size_t)(r + 3) * L.down_rb), _MM_HINT_T0);
+                                h_fo_cpu[r] = w0 * dot_fn(ex0.host_down + (size_t)r * L.down_rb, cpu_hq[k0], nb_ffn);
                             }
                             k_start = 1;
                         }
@@ -1756,8 +1852,8 @@ public:
                             const ExpertLoc& ex = L.experts[cpu_ids[k]];
                             float wk = cpu_w[k];
                             for (int r = r0; r < r1; ++r) {
-                                if (r + 4 < r1) _mm_prefetch((const char*)(ex.host_down + (size_t)(r + 4) * L.down_rb), _MM_HINT_T0);
-                                h_fo_cpu[r] += wk * dot_d(ex.host_down + (size_t)r * L.down_rb, cpu_hq[k], nb_ffn);
+                                if (r + 3 < r1) _mm_prefetch((const char*)(ex.host_down + (size_t)(r + 3) * L.down_rb), _MM_HINT_T0);
+                                h_fo_cpu[r] += wk * dot_fn(ex.host_down + (size_t)r * L.down_rb, cpu_hq[k], nb_ffn);
                             }
                         }
                     });
@@ -1766,14 +1862,16 @@ public:
                 auto run_phase_b_subset = [&](const int* sub_k, int n_sub, bool init_out) {
                     if (n_sub <= 0) return;
                     switch (L.down_type) {
-                        case GGML_IQ3_S:   run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq3_s_q8_K(p,x,nb); });   break;
-                        case GGML_IQ3_XXS: run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq3_xxs_q8_K(p,x,nb); }); break;
-                        case GGML_IQ2_S:   run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_s_q8_K(p,x,nb); });   break;
-                        case GGML_IQ2_XS:  run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_xs_q8_K(p,x,nb); });  break;
-                        case GGML_IQ2_XXS: run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq2_xxs_q8_K(p,x,nb); }); break;
-                        case GGML_IQ1_M:   run_phase_b_t(sub_k, n_sub, init_out, [](const uint8_t* p, const CpuBlockQ8K* x, int nb){ return cpu_dot_iq1_m_q8_K(p,x,nb); });   break;
+                        case GGML_IQ3_S:   run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq3_s_q8_K);   break;
+                        case GGML_IQ3_XXS: run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq3_xxs_q8_K); break;
+                        case GGML_IQ2_S:   run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq2_s_q8_K);   break;
+                        case GGML_IQ2_XS:  run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq2_xs_q8_K);  break;
+                        case GGML_IQ2_XXS: run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq2_xxs_q8_K); break;
+                        case GGML_IQ1_M:   run_phase_b_t(sub_k, n_sub, init_out, cpu_dot_iq1_m_q8_K);   break;
                         default:
-                            run_phase_b_t(sub_k, n_sub, init_out, [&](const uint8_t* p, const CpuBlockQ8K* x, int) { return cpu_dot_quant(L.down_type, p, x, Q4_FFN_DIM); });
+                            run_phase_b_t(sub_k, n_sub, init_out, [&](const uint8_t* a, const CpuBlockQ8K* x, int) {
+                                return cpu_dot_quant(L.down_type, a, x, Q4_FFN_DIM);
+                            });
                             break;
                     }
                 };
@@ -1842,35 +1940,43 @@ public:
 
         if (!need_logits) return 0;
 
-        // 4. Final Output HC + LM Head (Q6_K [2048, 248320])
+        // 4. Final Output HC + LM Head (Q6_K [2048, 248320]) via CUDA Graph for BOTH greedy AND Web UI sampling!
         auto tlm0 = clk::now();
-        if (temp <= 0.0f || !rng) {
-            if (!lm_graph_greedy) {
-                cu.check(cu.cuStreamBeginCapture_v2(st, 2), "begin lm capture");
-                CUdeviceptr nullp = 0;
-                void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
-                launch(fn_gr_norm_quant, 4, 1, 256, a1);
-                gemv(out_hc_down, d_gr_xn, d_xq_hc, d_gr_lo);
-                void* a2[] = { &d_gr_lo, &d_gr_lo, &d_xq_lo, &nullp, &zero, &one };
-                launch(fn_gr_split_silu_quant, 1, 1, 256, a2);
-                gemv(out_hc_up, d_gr_lo, d_xq_lo, d_gr_gate);
-                void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
-                launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
-                gemv(out_weight, d_xn, d_xq, d_logits);
-                int nv = Q4_VOCAB;
-                void* am[] = { &d_logits, &nv, &d_argmax };
-                launch(fn_argmax, 1, 1, 256, am);
-                cu.cuMemcpyDtoHAsync_v2(h_argmax, d_argmax, sizeof(int32_t), st);
-                CUgraph g = nullptr;
-                cu.check(cu.cuStreamEndCapture(st, &g), "end lm capture");
-                cu.check(cu.cuGraphInstantiateWithFlags(&lm_graph_greedy, g, 0), "inst lm graph");
-                cu.cuGraphDestroy(g);
-            }
-            cu.check(cu.cuGraphLaunch(lm_graph_greedy, st), "launch lm graph");
-            cu.cuStreamSynchronize(st);
-            prof_lm_head_ms += to_ms(tlm0, clk::now());
-            return h_argmax[0];
-        } else {
+        int32_t tok_out = run_lm_head(temp, top_p, top_k, rng);
+        prof_lm_head_ms += to_ms(tlm0, clk::now());
+        return tok_out;
+    }
+
+    int32_t sample_from_topk64(int top_k, float temp, float top_p, std::mt19937& rng) const {
+        int k = std::min(std::max(top_k, 1), 64);
+        float mx = h_topk_vals[0];
+        double sum = 0.0;
+        double probs[64];
+        for (int i = 0; i < k; ++i) {
+            probs[i] = std::exp((double)(h_topk_vals[i] - mx) / (double)temp);
+            sum += probs[i];
+        }
+        double cum = 0.0;
+        int keep = k;
+        for (int i = 0; i < k; ++i) {
+            probs[i] /= sum;
+            cum += probs[i];
+            if (cum >= top_p) { keep = i + 1; break; }
+        }
+        std::uniform_real_distribution<double> dist(0.0, cum);
+        double r = dist(rng), acc = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            acc += probs[i];
+            if (r <= acc) return h_topk_ids[i];
+        }
+        return h_topk_ids[0];
+    }
+
+    int32_t run_lm_head(float temp, float top_p, int top_k, std::mt19937* rng) {
+        float eps = Q4_RMS_EPS;
+        int one = 1, zero = 0;
+        int nv = Q4_VOCAB;
+        auto emit_lm_body = [&]() {
             CUdeviceptr nullp = 0;
             void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
             launch(fn_gr_norm_quant, 4, 1, 256, a1);
@@ -1881,9 +1987,46 @@ public:
             void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
             launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
             gemv(out_weight, d_xn, d_xq, d_logits);
+        };
+
+        if (temp <= 0.0f || !rng) {
+            if (!lm_graph_greedy) {
+                cu.check(cu.cuStreamBeginCapture_v2(st, 2), "begin lm greedy capture");
+                emit_lm_body();
+                void* am1[] = { &d_logits, &nv, &d_topk_tmp_v, &d_topk_tmp_i };
+                launch(fn_argmax_s1, 32, 1, 256, am1);
+                void* am2[] = { &d_topk_tmp_v, &d_topk_tmp_i, &d_argmax };
+                launch(fn_argmax_s2, 1, 1, 32, am2);
+                cu.cuMemcpyDtoHAsync_v2(h_argmax, d_argmax, sizeof(int32_t), st);
+                CUgraph g = nullptr;
+                cu.check(cu.cuStreamEndCapture(st, &g), "end lm greedy capture");
+                cu.check(cu.cuGraphInstantiateWithFlags(&lm_graph_greedy, g, 0), "inst lm greedy graph");
+                cu.cuGraphDestroy(g);
+            }
+            cu.check(cu.cuGraphLaunch(lm_graph_greedy, st), "launch lm greedy graph");
+            cu.cuStreamSynchronize(st);
+            return h_argmax[0];
+        } else if (top_k > 0 && top_k <= 64) {
+            if (!lm_graph_sample) {
+                cu.check(cu.cuStreamBeginCapture_v2(st, 2), "begin lm sample capture");
+                emit_lm_body();
+                void* as1[] = { &d_logits, &nv, &d_topk_tmp_v, &d_topk_tmp_i };
+                launch(fn_topk64_s1, 32, 1, 256, as1);
+                void* as2[] = { &d_topk_tmp_v, &d_topk_tmp_i, &d_topk_out_v, &d_topk_out_i };
+                launch(fn_topk64_s2, 1, 1, 256, as2);
+                cu.cuMemcpyDtoHAsync_v2(h_topk_pkg, d_topk_pkg, TOPK_PKG_BYTES, st);
+                CUgraph g = nullptr;
+                cu.check(cu.cuStreamEndCapture(st, &g), "end lm sample capture");
+                cu.check(cu.cuGraphInstantiateWithFlags(&lm_graph_sample, g, 0), "inst lm sample graph");
+                cu.cuGraphDestroy(g);
+            }
+            cu.check(cu.cuGraphLaunch(lm_graph_sample, st), "launch lm sample graph");
+            cu.cuStreamSynchronize(st);
+            return sample_from_topk64(top_k, temp, top_p, *rng);
+        } else {
+            emit_lm_body();
             cu.cuMemcpyDtoHAsync_v2(h_logits, d_logits, Q4_VOCAB * sizeof(float), st);
             cu.cuStreamSynchronize(st);
-            prof_lm_head_ms += to_ms(tlm0, clk::now());
             return sample_top_k_p(h_logits, Q4_VOCAB, temp, top_k, top_p, *rng);
         }
     }
@@ -2186,6 +2329,43 @@ public:
                         CpuBlockQ8K* my_hq = b_thr_hq.data() + (size_t)tid * PREFILL_BATCH_MAX * NB_FFN;
                         float* my_fo = b_thr_fo.data() + (size_t)tid * PREFILL_BATCH_MAX * Q4_N_EMBD;
 
+                        if (M == 1) {
+                            const CpuBlockQ8K* x0 = xs[0];
+                            if (L.gate_type == L.up_type) {
+                                for (int r = 0; r < Q4_FFN_DIM; ++r) {
+                                    if (r + 2 < Q4_FFN_DIM) {
+                                        _mm_prefetch((const char*)(ex.host_gate + (size_t)(r + 2) * L.gate_rb), _MM_HINT_T0);
+                                        _mm_prefetch((const char*)(ex.host_up   + (size_t)(r + 2) * L.up_rb),   _MM_HINT_T0);
+                                    }
+                                    float g, u;
+                                    cpu_dot_quant_2rows(L.gate_type, ex.host_gate + (size_t)r * L.gate_rb,
+                                                        ex.host_up + (size_t)r * L.up_rb, x0, Q4_N_EMBD, g, u);
+                                    my_h[r] = fast_silu(g) * u;
+                                }
+                            } else {
+                                for (int r = 0; r < Q4_FFN_DIM; ++r) {
+                                    float g = cpu_dot_quant(L.gate_type, ex.host_gate + (size_t)r * L.gate_rb, x0, Q4_N_EMBD);
+                                    float u = cpu_dot_quant(L.up_type,   ex.host_up   + (size_t)r * L.up_rb,   x0, Q4_N_EMBD);
+                                    my_h[r] = fast_silu(g) * u;
+                                }
+                            }
+                            quantize_row_q8_K_avx2(my_h, my_hq, Q4_FFN_DIM);
+                            float* dst_fo = my_fo + (size_t)grp[0].t * Q4_N_EMBD;
+                            float w0 = grp[0].w;
+                            for (int r = 0; r < Q4_N_EMBD; r += 2) {
+                                if (r + 4 < Q4_N_EMBD) {
+                                    _mm_prefetch((const char*)(ex.host_down + (size_t)(r + 4) * L.down_rb), _MM_HINT_T0);
+                                    _mm_prefetch((const char*)(ex.host_down + (size_t)(r + 5) * L.down_rb), _MM_HINT_T0);
+                                }
+                                float o0, o1;
+                                cpu_dot_quant_2rows(L.down_type, ex.host_down + (size_t)r * L.down_rb,
+                                                    ex.host_down + (size_t)(r + 1) * L.down_rb, my_hq, Q4_FFN_DIM, o0, o1);
+                                dst_fo[r]     += w0 * o0;
+                                dst_fo[r + 1] += w0 * o1;
+                            }
+                            return;
+                        }
+
                         float g_out[PREFILL_BATCH_MAX], u_out[PREFILL_BATCH_MAX];
                         for (int r = 0; r < Q4_FFN_DIM; ++r) {
                             if (r + 2 < Q4_FFN_DIM) {
@@ -2315,46 +2495,7 @@ public:
             if (chunk_need_logits && !(cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
                 cu.cuMemcpyDtoDAsync_v2(d_r, d_b_r + (size_t)(B - 1) * Q4_HC_DIM * sizeof(float),
                                         Q4_HC_DIM * sizeof(float), st);
-                if (temp <= 0.0f || !rng) {
-                    if (!lm_graph_greedy) {
-                        cu.check(cu.cuStreamBeginCapture_v2(st, 2), "begin lm capture");
-                        CUdeviceptr nullp = 0;
-                        void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
-                        launch(fn_gr_norm_quant, 4, 1, 256, a1);
-                        gemv(out_hc_down, d_gr_xn, d_xq_hc, d_gr_lo);
-                        void* a2[] = { &d_gr_lo, &d_gr_lo, &d_xq_lo, &nullp, &zero, &one };
-                        launch(fn_gr_split_silu_quant, 1, 1, 256, a2);
-                        gemv(out_hc_up, d_gr_lo, d_xq_lo, d_gr_gate);
-                        void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
-                        launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
-                        gemv(out_weight, d_xn, d_xq, d_logits);
-                        int nv = Q4_VOCAB;
-                        void* am[] = { &d_logits, &nv, &d_argmax };
-                        launch(fn_argmax, 1, 1, 256, am);
-                        cu.cuMemcpyDtoHAsync_v2(h_argmax, d_argmax, sizeof(int32_t), st);
-                        CUgraph g = nullptr;
-                        cu.check(cu.cuStreamEndCapture(st, &g), "end lm capture");
-                        cu.check(cu.cuGraphInstantiateWithFlags(&lm_graph_greedy, g, 0), "inst lm graph");
-                        cu.cuGraphDestroy(g);
-                    }
-                    cu.check(cu.cuGraphLaunch(lm_graph_greedy, st), "launch lm graph");
-                    cu.cuStreamSynchronize(st);
-                    out_tok = h_argmax[0];
-                } else {
-                    CUdeviceptr nullp = 0;
-                    void* a1[] = { &d_r, &nullp, &nullp, (void*)&out_hc_norm.ptr, &d_gr_xn, &d_xq_hc, &zero, &one, &eps };
-                    launch(fn_gr_norm_quant, 4, 1, 256, a1);
-                    gemv(out_hc_down, d_gr_xn, d_xq_hc, d_gr_lo);
-                    void* a2[] = { &d_gr_lo, &d_gr_lo, &d_xq_lo, &nullp, &zero, &one };
-                    launch(fn_gr_split_silu_quant, 1, 1, 256, a2);
-                    gemv(out_hc_up, d_gr_lo, d_xq_lo, d_gr_gate);
-                    void* a3[] = { &d_gr_xn, &d_gr_gate, &d_xn, &d_xq, &one };
-                    launch(fn_gr_gate_mean_quant, 1, 1, 256, a3);
-                    gemv(out_weight, d_xn, d_xq, d_logits);
-                    cu.cuMemcpyDtoHAsync_v2(h_logits, d_logits, Q4_VOCAB * sizeof(float), st);
-                    cu.cuStreamSynchronize(st);
-                    out_tok = sample_top_k_p(h_logits, Q4_VOCAB, temp, top_k, top_p, *rng);
-                }
+                out_tok = run_lm_head(temp, top_p, top_k, rng);
             }
             c0 += B;
             pf_chunks++;
@@ -2426,6 +2567,7 @@ public:
             if (shexp_graph[i]) cu.cuGraphExecDestroy(shexp_graph[i]);
         }
         if (lm_graph_greedy) cu.cuGraphExecDestroy(lm_graph_greedy);
+        if (lm_graph_sample) cu.cuGraphExecDestroy(lm_graph_sample);
         for (int i = 0; i < 24; ++i) if (io_events[i]) CloseHandle(io_events[i]);
         if (h_shard1_io != INVALID_HANDLE_VALUE) CloseHandle(h_shard1_io);
         if (h_pack_io != INVALID_HANDLE_VALUE) CloseHandle(h_pack_io);
@@ -2438,6 +2580,7 @@ public:
         if (h_fo_cpu) cu.cuMemFreeHost(h_fo_cpu);
         if (h_logits) cu.cuMemFreeHost(h_logits);
         if (h_argmax) cu.cuMemFreeHost(h_argmax);
+        if (h_topk_pkg) cu.cuMemFreeHost(h_topk_pkg);
         if (h_pos) cu.cuMemFreeHost(h_pos);
         if (h_b_route) cu.cuMemFreeHost(h_b_route);
         if (h_b_xn) cu.cuMemFreeHost(h_b_xn);

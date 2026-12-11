@@ -14,6 +14,7 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#pragma comment(lib, "Synchronization.lib")
 #include "quant_tables.hpp"
 #include "gguf.hpp"
 
@@ -176,10 +177,11 @@ inline float cpu_dot_iq3_s_q8_K(const uint8_t* w, const CpuBlockQ8K* x, int nb) 
         for (int sb = 0; sb < 8; ++sb) {
             uint8_t qhb = qh[sb];
             const uint8_t* qsb = qs + sb * 8;
-            __m256i q8v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)qsb));
-            __m256i hb  = _mm256_and_si256(_mm256_set1_epi32((int)qhb), _mm256_setr_epi32(1,2,4,8,16,32,64,128));
-            __m256i hi  = _mm256_and_si256(_mm256_cmpgt_epi32(hb, _mm256_setzero_si256()), _mm256_set1_epi32(256));
-            __m256i v   = _mm256_i32gather_epi32((const int*)iq3s_grid, _mm256_or_si256(q8v, hi), 4);
+            __m256i v = _mm256_setr_epi32(
+                (int)iq3s_grid[qsb[0] | (((qhb >> 0) & 1) << 8)], (int)iq3s_grid[qsb[1] | (((qhb >> 1) & 1) << 8)],
+                (int)iq3s_grid[qsb[2] | (((qhb >> 2) & 1) << 8)], (int)iq3s_grid[qsb[3] | (((qhb >> 3) & 1) << 8)],
+                (int)iq3s_grid[qsb[4] | (((qhb >> 4) & 1) << 8)], (int)iq3s_grid[qsb[5] | (((qhb >> 5) & 1) << 8)],
+                (int)iq3s_grid[qsb[6] | (((qhb >> 6) & 1) << 8)], (int)iq3s_grid[qsb[7] | (((qhb >> 7) & 1) << 8)]);
             uint32_t s32; std::memcpy(&s32, signs + sb * 4, 4);
             __m256i vx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
             __m256i p16 = dot32_p16(v, s32, vx, shuf, bitmask, ones8);
@@ -249,7 +251,7 @@ inline float cpu_dot_iq3_xxs_q8_K(const uint8_t* w, const CpuBlockQ8K* x, int nb
             uint32_t aux32; std::memcpy(&aux32, aux + sb * 4, 4);
             const uint8_t* qsb = qs + sb * 8;
             __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)qsb));
-            __m256i v   = _mm256_i32gather_epi32((const int*)iq3xxs_grid, idx, 4);
+            __m256i v = _mm256_i32gather_epi32((const int*)iq3xxs_grid, idx, 4);
             uint32_t s32 = (uint32_t)ksigns_iq2xs[aux32 & 127]
                          | ((uint32_t)ksigns_iq2xs[(aux32 >> 7) & 127] << 8)
                          | ((uint32_t)ksigns_iq2xs[(aux32 >> 14) & 127] << 16)
@@ -284,16 +286,10 @@ inline void cpu_dot_iq3_xxs_q8_K_2rows(const uint8_t* w0, const uint8_t* w1, con
             std::memcpy(&a0, aux0 + sb * 4, 4);
             std::memcpy(&a1, aux1 + sb * 4, 4);
             const uint8_t *qsb0 = qs0 + sb * 8, *qsb1 = qs1 + sb * 8;
-            __m256i v0 = _mm256_setr_epi32(
-                (int)iq3xxs_grid[qsb0[0]], (int)iq3xxs_grid[qsb0[1]],
-                (int)iq3xxs_grid[qsb0[2]], (int)iq3xxs_grid[qsb0[3]],
-                (int)iq3xxs_grid[qsb0[4]], (int)iq3xxs_grid[qsb0[5]],
-                (int)iq3xxs_grid[qsb0[6]], (int)iq3xxs_grid[qsb0[7]]);
-            __m256i v1 = _mm256_setr_epi32(
-                (int)iq3xxs_grid[qsb1[0]], (int)iq3xxs_grid[qsb1[1]],
-                (int)iq3xxs_grid[qsb1[2]], (int)iq3xxs_grid[qsb1[3]],
-                (int)iq3xxs_grid[qsb1[4]], (int)iq3xxs_grid[qsb1[5]],
-                (int)iq3xxs_grid[qsb1[6]], (int)iq3xxs_grid[qsb1[7]]);
+            __m256i idx0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)qsb0));
+            __m256i idx1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)qsb1));
+            __m256i v0 = _mm256_i32gather_epi32((const int*)iq3xxs_grid, idx0, 4);
+            __m256i v1 = _mm256_i32gather_epi32((const int*)iq3xxs_grid, idx1, 4);
             uint32_t s0 = (uint32_t)ksigns_iq2xs[a0 & 127]
                         | ((uint32_t)ksigns_iq2xs[(a0 >> 7) & 127] << 8)
                         | ((uint32_t)ksigns_iq2xs[(a0 >> 14) & 127] << 16)
@@ -689,21 +685,24 @@ static inline __m256i unpack_sign32(uint32_t signs32, __m256i shuf, __m256i bitm
 inline void cpu_dot_iq3_xxs_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const* xs, int M, int nb, float* out) {
     DEFINE_SIGN_CONSTS();
     for (int m = 0; m < M; ++m) out[m] = 0.0f;
-    for (int m0 = 0; m0 < M; m0 += 16) {
-        int mc = (M - m0 < 16) ? (M - m0) : 16;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int mc = (M - m0 < 8) ? (M - m0) : 8;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w + b * 98;
             uint16_t dh; std::memcpy(&dh, bp, 2);
             float dw = fp16_to_fp32(dh) * 0.25f;
             const uint8_t* qs = bp + 2;
             const uint8_t* aux = bp + 66;
-            __m256i acc[16];
+            __m256i acc[8];
             for (int m = 0; m < mc; ++m) acc[m] = _mm256_setzero_si256();
             for (int sb = 0; sb < 8; ++sb) {
                 uint32_t aux32; std::memcpy(&aux32, aux + sb * 4, 4);
                 const uint8_t* qsb = qs + sb * 8;
-                __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)qsb));
-                __m256i v   = _mm256_i32gather_epi32((const int*)iq3xxs_grid, idx, 4);
+                __m256i v = _mm256_setr_epi32(
+                    (int)iq3xxs_grid[qsb[0]], (int)iq3xxs_grid[qsb[1]],
+                    (int)iq3xxs_grid[qsb[2]], (int)iq3xxs_grid[qsb[3]],
+                    (int)iq3xxs_grid[qsb[4]], (int)iq3xxs_grid[qsb[5]],
+                    (int)iq3xxs_grid[qsb[6]], (int)iq3xxs_grid[qsb[7]]);
                 uint32_t s32 = (uint32_t)ksigns_iq2xs[aux32 & 127]
                              | ((uint32_t)ksigns_iq2xs[(aux32 >> 7) & 127] << 8)
                              | ((uint32_t)ksigns_iq2xs[(aux32 >> 14) & 127] << 16)
@@ -726,8 +725,8 @@ inline void cpu_dot_iq3_xxs_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* cons
 inline void cpu_dot_iq3_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const* xs, int M, int nb, float* out) {
     DEFINE_SIGN_CONSTS();
     for (int m = 0; m < M; ++m) out[m] = 0.0f;
-    for (int m0 = 0; m0 < M; m0 += 16) {
-        int mc = (M - m0 < 16) ? (M - m0) : 16;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int mc = (M - m0 < 8) ? (M - m0) : 8;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w + b * 110;
             uint16_t dh; std::memcpy(&dh, bp, 2);
@@ -736,7 +735,7 @@ inline void cpu_dot_iq3_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const*
             const uint8_t* qh = bp + 66;
             const uint8_t* signs = bp + 74;
             const uint8_t* scales = bp + 106;
-            __m256i acc[16];
+            __m256i acc[8];
             for (int m = 0; m < mc; ++m) acc[m] = _mm256_setzero_si256();
             for (int sb = 0; sb < 8; ++sb) {
                 uint8_t qhb = qh[sb];
@@ -765,15 +764,15 @@ inline void cpu_dot_iq3_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const*
 inline void cpu_dot_iq2_xs_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const* xs, int M, int nb, float* out) {
     DEFINE_SIGN_CONSTS();
     for (int m = 0; m < M; ++m) out[m] = 0.0f;
-    for (int m0 = 0; m0 < M; m0 += 16) {
-        int mc = (M - m0 < 16) ? (M - m0) : 16;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int mc = (M - m0 < 8) ? (M - m0) : 8;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w + b * 74;
             uint16_t dh; std::memcpy(&dh, bp, 2);
             float dw = fp16_to_fp32(dh) * 0.125f;
             const uint16_t* qs = (const uint16_t*)(bp + 2);
             const uint8_t* scales = bp + 66;
-            __m256i acc[16];
+            __m256i acc[8];
             for (int m = 0; m < mc; ++m) acc[m] = _mm256_setzero_si256();
             for (int sb = 0; sb < 8; ++sb) {
                 uint16_t q0 = qs[sb * 4 + 0], q1 = qs[sb * 4 + 1], q2 = qs[sb * 4 + 2], q3 = qs[sb * 4 + 3];
@@ -803,8 +802,8 @@ inline void cpu_dot_iq2_xs_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const
 inline void cpu_dot_iq2_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const* xs, int M, int nb, float* out) {
     DEFINE_SIGN_CONSTS();
     for (int m = 0; m < M; ++m) out[m] = 0.0f;
-    for (int m0 = 0; m0 < M; m0 += 16) {
-        int mc = (M - m0 < 16) ? (M - m0) : 16;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int mc = (M - m0 < 8) ? (M - m0) : 8;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w + b * 82;
             uint16_t dh; std::memcpy(&dh, bp, 2);
@@ -813,7 +812,7 @@ inline void cpu_dot_iq2_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const*
             const uint8_t* signs = bp + 34;
             const uint8_t* qh = bp + 66;
             const uint8_t* scales = bp + 74;
-            __m256i acc[16];
+            __m256i acc[8];
             for (int m = 0; m < mc; ++m) acc[m] = _mm256_setzero_si256();
             for (int sb = 0; sb < 8; ++sb) {
                 uint8_t qhb = qh[sb];
@@ -840,6 +839,46 @@ inline void cpu_dot_iq2_s_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const*
     }
 }
 
+inline void cpu_dot_iq2_xxs_q8_K_batch(const uint8_t* w, const CpuBlockQ8K* const* xs, int M, int nb, float* out) {
+    DEFINE_SIGN_CONSTS();
+    for (int m = 0; m < M; ++m) out[m] = 0.0f;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int mc = (M - m0 < 8) ? (M - m0) : 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* bp = w + b * 66;
+            uint16_t dh; std::memcpy(&dh, bp, 2);
+            float dw = fp16_to_fp32(dh) * 0.125f;
+            const uint8_t* qs = bp + 2;
+            __m256i acc[8];
+            for (int m = 0; m < mc; ++m) acc[m] = _mm256_setzero_si256();
+            for (int sb = 0; sb < 8; ++sb) {
+                uint32_t aux0, aux1;
+                std::memcpy(&aux0, qs + sb * 8, 4);
+                std::memcpy(&aux1, qs + sb * 8 + 4, 4);
+                __m256i v = _mm256_setr_epi64x(
+                    (long long)iq2xxs_grid[aux0 & 0xFF],
+                    (long long)iq2xxs_grid[(aux0 >> 8) & 0xFF],
+                    (long long)iq2xxs_grid[(aux0 >> 16) & 0xFF],
+                    (long long)iq2xxs_grid[aux0 >> 24]);
+                uint32_t s32 = (uint32_t)ksigns_iq2xs[aux1 & 127]
+                             | ((uint32_t)ksigns_iq2xs[(aux1 >> 7) & 127] << 8)
+                             | ((uint32_t)ksigns_iq2xs[(aux1 >> 14) & 127] << 16)
+                             | ((uint32_t)ksigns_iq2xs[(aux1 >> 21) & 127] << 24);
+                __m256i sgn = unpack_sign32(s32, shuf, bitmask, ones8);
+                __m256i vsc = _mm256_set1_epi16((short)(1 + 2 * (int)(aux1 >> 28)));
+                for (int m = 0; m < mc; ++m) {
+                    __m256i vx = _mm256_loadu_si256((const __m256i*)(xs[m0 + m][b].qs + sb * 32));
+                    __m256i p16 = _mm256_maddubs_epi16(v, _mm256_sign_epi8(vx, sgn));
+                    acc[m] = _mm256_add_epi32(acc[m], _mm256_madd_epi16(p16, vsc));
+                }
+            }
+            for (int m = 0; m < mc; ++m) {
+                out[m0 + m] += (dw * xs[m0 + m][b].d) * (float)hsum_epi32(acc[m]);
+            }
+        }
+    }
+}
+
 inline void cpu_dot_quant_batch(uint32_t type, const uint8_t* row, const CpuBlockQ8K* const* xs, int M, int n_in, float* out) {
     if (M <= 0) return;
     if (M == 1) { out[0] = cpu_dot_quant(type, row, xs[0], n_in); return; }
@@ -849,6 +888,7 @@ inline void cpu_dot_quant_batch(uint32_t type, const uint8_t* row, const CpuBloc
         case GGML_IQ3_S:   cpu_dot_iq3_s_q8_K_batch(row, xs, M, nb, out); return;
         case GGML_IQ2_XS:  cpu_dot_iq2_xs_q8_K_batch(row, xs, M, nb, out); return;
         case GGML_IQ2_S:   cpu_dot_iq2_s_q8_K_batch(row, xs, M, nb, out); return;
+        case GGML_IQ2_XXS: cpu_dot_iq2_xxs_q8_K_batch(row, xs, M, nb, out); return;
         default:
             for (int m = 0; m < M; ++m) out[m] = cpu_dot_quant(type, row, xs[m], n_in);
             return;
@@ -969,8 +1009,13 @@ public:
                         if (task_ptr) task_ptr(task_ctx, t, n_threads);
                         remaining.fetch_sub(1, std::memory_order_release);
                     } else {
-                        if (++spin < 200000) _mm_pause();
-                        else SwitchToThread();
+                        if (++spin < 400000) {
+                            _mm_pause();
+                        } else {
+                            uint64_t expected = seen;
+                            WaitOnAddress(&gen, &expected, sizeof(uint64_t), INFINITE);
+                            spin = 0;
+                        }
                     }
                 }
             });
@@ -984,6 +1029,7 @@ public:
         task_ptr = [](void* ctx, int tid, int nt) { (*(Fn*)ctx)(tid, nt); };
         remaining.store(n_threads - 1, std::memory_order_relaxed);
         gen.fetch_add(1, std::memory_order_release);
+        WakeByAddressAll(&gen);
         fn(0, n_threads);
         while (remaining.load(std::memory_order_acquire) > 0) _mm_pause();
     }
@@ -1006,6 +1052,8 @@ public:
 
     ~SpinPool() {
         stop.store(true, std::memory_order_release);
+        gen.fetch_add(1, std::memory_order_release);
+        WakeByAddressAll(&gen);
         for (auto& w : workers) if (w.joinable()) w.join();
     }
 };

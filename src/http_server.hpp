@@ -599,6 +599,7 @@ class OpenAIServer {
             }
             return true;
         };
+        eng.ensure_ram_resident();
         int32_t next_tok = eng.forward_prefill_batch(
             prompt_ids.data() + start_idx, (int)pf_new, pos, true,
             temp, top_p, top_k, &rng, &stop_flag, stream ? std::function<bool(int, int)>(pf_cb) : nullptr);

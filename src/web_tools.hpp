@@ -469,16 +469,107 @@ struct SearchResponse {
     std::string error;
 };
 
+inline std::vector<SearchItem> parse_yahoo_jp_html(const std::string& html, int max_results) {
+    std::vector<SearchItem> items;
+    size_t pos = 0;
+    while ((int)items.size() < max_results) {
+        size_t card = html.find("sw-Card Algo", pos);
+        if (card == std::string::npos) break;
+        size_t next_card = html.find("sw-Card Algo", card + 12);
+        size_t limit = (next_card == std::string::npos) ? html.size() : next_card;
+
+        size_t tp = html.find("sw-Card__title", card);
+        if (tp == std::string::npos || tp >= limit) { pos = card + 12; continue; }
+        size_t a_start = html.find("<a ", tp);
+        if (a_start == std::string::npos || a_start >= limit) { pos = card + 12; continue; }
+        size_t a_gt = html.find('>', a_start);
+        if (a_gt == std::string::npos || a_gt >= limit) { pos = card + 12; continue; }
+
+        std::string a_tag = html.substr(a_start, a_gt - a_start);
+        std::string href;
+        size_t hp = a_tag.find("href=\"");
+        if (hp != std::string::npos) {
+            size_t he = a_tag.find('"', hp + 6);
+            if (he != std::string::npos) href = decode_html_entities(a_tag.substr(hp + 6, he - hp - 6));
+        }
+
+        std::string title;
+        size_t h3 = html.find("sw-Card__titleMain", a_gt);
+        if (h3 != std::string::npos && h3 < limit) {
+            size_t h3_gt = html.find('>', h3);
+            size_t h3_end = html.find("</h3>", h3_gt);
+            if (h3_gt != std::string::npos && h3_end != std::string::npos && h3_end < limit) {
+                title = strip_tags_simple(html.substr(h3_gt + 1, h3_end - h3_gt - 1));
+            }
+        }
+
+        std::string snippet;
+        size_t sp = html.find("sw-Card__summary", a_gt);
+        if (sp != std::string::npos && sp < limit) {
+            size_t s_gt = html.find('>', sp);
+            size_t s_end = html.find("</p>", s_gt);
+            if (s_gt != std::string::npos && s_end != std::string::npos && s_end < limit) {
+                snippet = strip_tags_simple(html.substr(s_gt + 1, s_end - s_gt - 1));
+            }
+        }
+
+        if (!href.empty() && !title.empty() && href.rfind("http", 0) == 0) {
+            items.push_back({ title, href, snippet });
+        }
+        pos = (next_card == std::string::npos) ? html.size() : next_card;
+    }
+    return items;
+}
+
+inline bool is_bing_poisoned_results(const std::string& query, const std::vector<SearchItem>& items) {
+    if (items.empty()) return true;
+    std::string qlow = ci_lower(query);
+    if (qlow.find("windows") != std::string::npos || query.find("更新") != std::string::npos || query.find("保留") != std::string::npos) {
+        return false;
+    }
+    int win_hits = 0;
+    for (const auto& it : items) {
+        std::string tl = ci_lower(it.title);
+        if (tl.find("windows") != std::string::npos && (it.title.find("更新") != std::string::npos || it.title.find("アップデート") != std::string::npos || tl.find("update") != std::string::npos)) {
+            win_hits++;
+        }
+    }
+    return win_hits >= 2 || (items.size() == 1 && win_hits == 1);
+}
+
 inline SearchResponse web_search(const std::string& query, int max_results = 5) {
     SearchResponse out;
     if (query.empty()) { out.error = "Empty query"; return out; }
     max_results = std::clamp(max_results, 1, 10);
     std::string enc = url_encode(query);
 
-    // 1. Primary: DuckDuckGo HTML lite
-    auto r1 = http_get("https://html.duckduckgo.com/html/?q=" + enc, 262144, 10000);
+    // 1. Primary: Yahoo! JAPAN Search (Google-backed index, zero CAPTCHA in JP, high Japanese accuracy)
+    auto r1 = http_get("https://search.yahoo.co.jp/search?p=" + enc, 1048576, 10000);
     if (r1.ok) {
-        out.results = parse_ddg_html(r1.body, max_results);
+        out.results = parse_yahoo_jp_html(r1.body, max_results);
+        if (!out.results.empty()) {
+            out.ok = true;
+            out.provider = "yahoo-jp";
+            return out;
+        }
+    }
+
+    // 2. Fallback: Bing RSS (with JP locale + poisoned Windows-Update fallback guard)
+    auto r2 = http_get("https://www.bing.com/search?format=rss&setlang=ja-JP&cc=JP&q=" + enc, 262144, 10000);
+    if (r2.ok) {
+        auto bing_res = parse_bing_rss(r2.body, max_results);
+        if (!bing_res.empty() && !is_bing_poisoned_results(query, bing_res)) {
+            out.results = std::move(bing_res);
+            out.ok = true;
+            out.provider = "bing-rss";
+            return out;
+        }
+    }
+
+    // 3. Last resort: DuckDuckGo HTML lite
+    auto r3 = http_get("https://html.duckduckgo.com/html/?q=" + enc, 262144, 10000);
+    if (r3.ok) {
+        out.results = parse_ddg_html(r3.body, max_results);
         if (!out.results.empty()) {
             out.ok = true;
             out.provider = "duckduckgo";
@@ -486,18 +577,7 @@ inline SearchResponse web_search(const std::string& query, int max_results = 5) 
         }
     }
 
-    // 2. Fallback: Bing RSS (reliable XML, zero CAPTCHA)
-    auto r2 = http_get("https://www.bing.com/search?format=rss&q=" + enc, 262144, 10000);
-    if (r2.ok) {
-        out.results = parse_bing_rss(r2.body, max_results);
-        if (!out.results.empty()) {
-            out.ok = true;
-            out.provider = "bing-rss";
-            return out;
-        }
-    }
-
-    out.error = !r1.ok ? r1.error : (!r2.ok ? r2.error : "No search results found");
+    out.error = !r1.ok ? r1.error : (!r2.ok ? r2.error : (!r3.ok ? r3.error : "No search results found"));
     return out;
 }
 

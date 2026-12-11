@@ -168,6 +168,11 @@ select { width: 100%; padding: 8px 10px; font-size: 13px; cursor: pointer; }
 .mdl-msg.err { display: block; background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.4); color: #fca5a5; }
 .mdl-msg.ok { display: block; background: rgba(34,197,94,.14); border: 1px solid rgba(34,197,94,.4); color: #86efac; }
 .mdl-msg.info { display: block; background: rgba(59,130,246,.14); border: 1px solid rgba(59,130,246,.4); color: #93c5fd; }
+.mdl-msg.warn { display: block; background: rgba(245,158,11,.14); border: 1px solid rgba(245,158,11,.42); color: #fcd34d; }
+.preset-card.loaded { border-color: rgba(34,197,94,.55); border-left: 3px solid var(--green); background: rgba(34,197,94,.07); }
+.preset-card.sel:not(.loaded) { border-color: rgba(245,158,11,.65); border-left: 3px solid var(--amber); background: rgba(245,158,11,.08); }
+.ptag.loaded { background: rgba(34,197,94,.22); color: #86efac; border-color: rgba(34,197,94,.55); font-weight: 600; }
+.ptag.selected { background: rgba(245,158,11,.22); color: #fcd34d; border-color: rgba(245,158,11,.55); font-weight: 600; }
 .sb-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 30; }
 .sb-backdrop.open { display: block; }
 .sb-close { display: none; width: 32px; height: 32px; border-radius: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 20px; flex-shrink: 0; }
@@ -716,11 +721,54 @@ function setSelectVal(sel, val) {
   sel.value = v;
 }
 
+function syncSelectionUi() {
+  const curModel = normPath($('inModelPath').value.trim());
+  const activeModel = (modelLoaded && lastHealth) ? normPath(lastHealth.model_path) : '';
+  const isSameAsLoaded = !!(activeModel && curModel && curModel === activeModel);
+
+  const cards = $('presetList').querySelectorAll('.preset-card');
+  for (const el of cards) {
+    const pModel = normPath(el.dataset.model || '');
+    const isLoaded = !!(activeModel && pModel && pModel === activeModel);
+    const isSel = !!(curModel && pModel && pModel === curModel);
+    el.classList.toggle('loaded', isLoaded);
+    el.classList.toggle('sel', isSel);
+    const tagsBox = el.querySelector('.preset-tags');
+    if (tagsBox) {
+      const oldSel = tagsBox.querySelector('.ptag.selected');
+      if (oldSel) oldSel.remove();
+      const oldLoad = tagsBox.querySelector('.ptag.loaded');
+      if (isLoaded && !oldLoad) {
+        tagsBox.insertAdjacentHTML('afterbegin', '<span class="ptag loaded">&#9679; Loaded</span>');
+      } else if (!isLoaded && oldLoad) {
+        oldLoad.remove();
+      }
+      if (isSel && !isLoaded) {
+        tagsBox.insertAdjacentHTML('afterbegin', '<span class="ptag selected">Selected (未ロード)</span>');
+      }
+    }
+  }
+
+  const btn = $('btnLoadMdl');
+  if (btn && !btn.disabled) {
+    btn.textContent = isSameAsLoaded ? 'Reload Model' : 'Load Selected Model';
+  }
+  const selName = ($('presetList').querySelector('.preset-card.sel .preset-name')?.textContent)
+    || ($('inModelPath').value.trim().split(/[\\/]/).pop()) || '';
+  if (isSameAsLoaded) {
+    showMdlMsg('ok', `Loaded（現在ロード中）: ${selName || modelId} — VRAM ${lastHealth.vram_experts} / RAM ${lastHealth.ram_experts}`);
+  } else if (curModel) {
+    showMdlMsg('warn', `Selected のみ（未ロード）: ${selName} — 「Load Selected Model」またはダブルクリックでロードします`);
+  } else {
+    showMdlMsg('', '');
+  }
+}
+
 function applyPreset(p, btnEl) {
   $('inModelPath').value = p.model || '';
   $('inPackPath').value = p.pack || '';
   $('inProfPath').value = p.profile || '';
-  $('inVramRes').value = (p.vram_reserve_mb !== undefined && p.vram_reserve_mb !== null) ? p.vram_reserve_mb : 500;
+  $('inVramRes').value = (p.vram_reserve_mb !== undefined && p.vram_reserve_mb !== null) ? p.vram_reserve_mb : 250;
   $('inRamExp').value = (p.ram_experts_mb !== undefined && p.ram_experts_mb !== null) ? p.ram_experts_mb : 0;
   $('inThreads').value = (p.threads !== undefined && p.threads !== null) ? p.threads : 0;
   $('inMaxCtx').value = p.max_ctx || 65536;
@@ -729,6 +777,7 @@ function applyPreset(p, btnEl) {
   setSelectVal($('selProf'), p.profile || '');
   for (const el of $('presetList').querySelectorAll('.preset-card')) el.classList.remove('sel');
   if (btnEl) btnEl.classList.add('sel');
+  syncSelectionUi();
 }
 
 async function doScan() {
@@ -777,11 +826,14 @@ async function doScan() {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'preset-card';
+        btn.dataset.model = p.model || '';
         const isActive = !!(activeModel && activeModel === normPath(p.model));
         const isCur = !!(curModel && curModel === normPath(p.model));
+        if (isActive) btn.classList.add('loaded');
         if (isCur || (!curModel && isActive)) { btn.classList.add('sel'); matchedBtn = btn; }
         const tags = [];
-        if (isActive) tags.push('<span class="ptag active">Active</span>');
+        if (isActive) tags.push('<span class="ptag loaded">&#9679; Loaded</span>');
+        else if (isCur) tags.push('<span class="ptag selected">Selected (未ロード)</span>');
         if (!p.model_ok) tags.push('<span class="ptag" style="color:var(--err);border-color:rgba(248,113,113,.4)">Missing</span>');
         if (p.pack) tags.push(`<span class="ptag ${p.pack_ok ? 'ok' : ''}">Pack ${p.pack_ok ? '&#10003;' : '&#10007;'}</span>`);
         if (p.profile) tags.push(`<span class="ptag ${p.profile_ok ? 'ok' : ''}">Profile ${p.profile_ok ? '&#10003;' : '&#10007;'}</span>`);
@@ -795,6 +847,8 @@ async function doScan() {
       }
       if (!matchedBtn && !$('inModelPath').value.trim() && firstOkPreset) {
         applyPreset(firstOkPreset, firstOkBtn);
+      } else {
+        syncSelectionUi();
       }
     }
   } catch (e) {
@@ -1123,7 +1177,9 @@ $('selModel').onchange = e => {
     $('inPackPath').value = '';
     $('selPack').value = '';
   }
+  syncSelectionUi();
 };
+$('inModelPath').oninput = () => syncSelectionUi();
 $('selPack').onchange = e => { $('inPackPath').value = e.target.value; };
 $('selProf').onchange = e => { $('inProfPath').value = e.target.value; };
 $('inScanDir').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doScan(); } });
